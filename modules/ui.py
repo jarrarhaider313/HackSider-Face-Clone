@@ -10,9 +10,11 @@ Public API kept stable for the rest of the codebase:
 
 from __future__ import annotations
 
+import fcntl
 import os
 import platform
 import queue
+import struct
 import sys
 import tempfile
 import threading
@@ -255,14 +257,13 @@ def fit_image_to_size(image, width: int, height: int):
     ratio_w = width / w
     ratio_h = height / h
     ratio = min(ratio_w, ratio_h)
-    if ratio >= 1.0:
-        return image
     new_size = (max(1, int(w * ratio)), max(1, int(h * ratio)))
     if new_size == (w, h):
         return image
-    # Shrinking with the area filter keeps detail. Linear blur is what made
-    # the full frame look soft.
-    return gpu_resize(image, dsize=new_size, interpolation=cv2.INTER_AREA)
+    # Shrinking with the area filter keeps detail. Growing uses cubic so a
+    # 720p camera can fill the screen without the linear blur.
+    interp = cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_CUBIC
+    return gpu_resize(image, dsize=new_size, interpolation=interp)
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
@@ -435,6 +436,31 @@ def check_and_ignore_nsfw(target, destroy: Optional[Callable] = None) -> bool:
 # ─── camera enumeration (unchanged from tk version) ──────────────────────
 
 
+def _linux_capture_name(index: int) -> Optional[str]:
+    """Card name of a real camera, or None for metadata and loopback nodes."""
+    try:
+        fd = os.open(f"/dev/video{index}", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(104)
+        fcntl.ioctl(fd, 0x80685600, buf)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    driver = bytes(buf[0:16]).split(b"\0", 1)[0]
+    if driver == b"v4l2 loopback":
+        return None
+    caps = struct.unpack_from("<I", buf, 84)[0]
+    if caps & 0x80000000:
+        caps = struct.unpack_from("<I", buf, 88)[0]
+    if not caps & 0x1:
+        return None
+    card = bytes(buf[16:48]).split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+    return card or f"Camera {index}"
+
+
 def get_available_cameras() -> Tuple[List[int], List[str]]:
     if platform.system() == "Windows":
         try:
@@ -450,15 +476,16 @@ def get_available_cameras() -> Tuple[List[int], List[str]]:
     if platform.system() == "Darwin":
         return [0, 1], ["Camera 0", "Camera 1"]
 
-    # Linux probe
+    # Linux probe. Open the device node directly and keep only real
+    # capture cameras. The metadata node and our own meeting camera
+    # are not sources, and opening them through FFmpeg waits 30 seconds.
     indices: List[int] = []
     names: List[str] = []
     for i in range(10):
-        cap = cv2.VideoCapture(f"/dev/video{i}")
-        if cap.isOpened():
+        name = _linux_capture_name(i)
+        if name:
             indices.append(i)
-            names.append(f"Camera {i}")
-            cap.release()
+            names.append(name)
 
     from modules.mac_camera import NETWORK_INDEX, current_url
     # This PC has no webcam. Wait briefly so a laptop that is already
@@ -603,6 +630,10 @@ class MainWindow(QMainWindow):
         self.btn_destroy.setToolTip(_("Stop processing and close the application"))
         self.btn_destroy.clicked.connect(self.close)
         self.statusBar().addPermanentWidget(self.btn_destroy)
+        # Hold the meeting camera from the moment the window opens, so
+        # Meet has a picture to open instead of retrying until the device
+        # is full. Live replaces this black frame with the swapped one.
+        _publish_virtual_camera(np.zeros((1080, 1920, 3), np.uint8))
 
     def _build_image_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -1399,6 +1430,10 @@ class _CaptureWorker(QThread):
         misses = 0
         while not self._stop.is_set():
             ret, frame = self._cap.read()
+            # The USB camera has not finished this frame yet. Keep the
+            # picture already on screen instead of stopping the preview.
+            if ret and frame is None:
+                continue
             usable = (
                 ret
                 and frame is not None
@@ -1713,9 +1748,10 @@ class WebcamPreviewWindow(QWidget):
         )
         self._fit_preview_to_camera()
 
-        # One slot each. A deeper queue shows frames that already happened.
-        self._capture_queue: queue.Queue = queue.Queue(maxsize=1)
-        self._processed_queue: queue.Queue = queue.Queue(maxsize=1)
+        # Two finished frames, as in the original preview. The next tick
+        # shows the frame still waiting, so motion is not skipped.
+        self._capture_queue: queue.Queue = queue.Queue(maxsize=2)
+        self._processed_queue: queue.Queue = queue.Queue(maxsize=2)
         self._stop_event = threading.Event()
 
         reconnect = None
@@ -1752,21 +1788,17 @@ class WebcamPreviewWindow(QWidget):
         if self._stop_event.is_set():
             self.close()
             return
-        bgr_frame = None
-        while True:
-            try:
-                bgr_frame = self._processed_queue.get_nowait()
-            except queue.Empty:
-                break
-        if bgr_frame is None:
+        try:
+            bgr_frame = self._processed_queue.get_nowait()
+        except queue.Empty:
             return
-        # Show the camera frame at its own size. Scaling it down to the old
-        # 640x360 window was the softness across the whole picture.
+        # The camera stays at its capture size. The window can be larger, and
+        # then this scales the picture up to fill it.
         frame_h, frame_w = bgr_frame.shape[:2]
-        if self._image_label.width() + 4 < frame_w or self._image_label.height() + 4 < frame_h:
-            bgr_frame = fit_image_to_size(
-                bgr_frame, self._image_label.width(), self._image_label.height()
-            )
+        label_w = self._image_label.width()
+        label_h = self._image_label.height()
+        if abs(label_w - frame_w) > 4 or abs(label_h - frame_h) > 4:
+            bgr_frame = fit_image_to_size(bgr_frame, label_w, label_h)
         self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
 
     def _fit_preview_to_camera(self) -> None:
@@ -1780,10 +1812,9 @@ class WebcamPreviewWindow(QWidget):
             avail = screen.availableGeometry()
             max_w = max(16, avail.width() - 24)
             max_h = max(16, avail.height() - 48)
-            if frame_w > max_w or frame_h > max_h:
-                scale = min(max_w / frame_w, max_h / frame_h)
-                frame_w = max(16, int(frame_w * scale))
-                frame_h = max(16, int(frame_h * scale))
+            scale = min(max_w / frame_w, max_h / frame_h)
+            frame_w = max(16, int(frame_w * scale))
+            frame_h = max(16, int(frame_h * scale))
         self.resize(frame_w, frame_h)
 
     def closeEvent(self, event) -> None:

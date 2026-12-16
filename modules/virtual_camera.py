@@ -46,6 +46,8 @@ class VirtualCamera:
 
     def close(self) -> None:
         self._stop.set()
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.0)
 
     def _latest(self, frame: np.ndarray) -> np.ndarray:
         while True:
@@ -73,12 +75,19 @@ class VirtualCamera:
         size: Optional[tuple] = None
         announced = False
         next_try = 0.0
+        last = None
         while not self._stop.is_set():
             try:
-                frame = self._queue.get(timeout=0.2)
+                frame = self._queue.get(timeout=1 / 30)
+                frame = self._latest(frame)
+                last = frame
             except queue.Empty:
+                # Keep sending the newest picture. Meet treats a silent
+                # camera as unavailable and opens it again until the
+                # device is full.
+                frame = last
+            if frame is None:
                 continue
-            frame = self._latest(frame)
             height, width = frame.shape[:2]
             if cam is None or size != (width, height):
                 if cam is not None:
