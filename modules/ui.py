@@ -257,13 +257,14 @@ def fit_image_to_size(image, width: int, height: int):
     ratio_w = width / w
     ratio_h = height / h
     ratio = min(ratio_w, ratio_h)
+    if ratio >= 1.0:
+        return image
     new_size = (max(1, int(w * ratio)), max(1, int(h * ratio)))
     if new_size == (w, h):
         return image
-    # Shrinking with the area filter keeps detail. Growing uses cubic so a
-    # 720p camera can fill the screen without the linear blur.
-    interp = cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_CUBIC
-    return gpu_resize(image, dsize=new_size, interpolation=interp)
+    # Shrinking with the area filter keeps detail. Stretching a 720p frame
+    # up to the screen turns each camera block into a visible streak.
+    return gpu_resize(image, dsize=new_size, interpolation=cv2.INTER_AREA)
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
@@ -1792,13 +1793,13 @@ class WebcamPreviewWindow(QWidget):
             bgr_frame = self._processed_queue.get_nowait()
         except queue.Empty:
             return
-        # The camera stays at its capture size. The window can be larger, and
-        # then this scales the picture up to fill it.
+        # Show the camera frame at its own size. Stretching it to fill the
+        # screen turns the camera's fine blocks into streaks.
         frame_h, frame_w = bgr_frame.shape[:2]
-        label_w = self._image_label.width()
-        label_h = self._image_label.height()
-        if abs(label_w - frame_w) > 4 or abs(label_h - frame_h) > 4:
-            bgr_frame = fit_image_to_size(bgr_frame, label_w, label_h)
+        if self._image_label.width() + 4 < frame_w or self._image_label.height() + 4 < frame_h:
+            bgr_frame = fit_image_to_size(
+                bgr_frame, self._image_label.width(), self._image_label.height()
+            )
         self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
 
     def _fit_preview_to_camera(self) -> None:
@@ -1812,9 +1813,10 @@ class WebcamPreviewWindow(QWidget):
             avail = screen.availableGeometry()
             max_w = max(16, avail.width() - 24)
             max_h = max(16, avail.height() - 48)
-            scale = min(max_w / frame_w, max_h / frame_h)
-            frame_w = max(16, int(frame_w * scale))
-            frame_h = max(16, int(frame_h * scale))
+            if frame_w > max_w or frame_h > max_h:
+                scale = min(max_w / frame_w, max_h / frame_h)
+                frame_w = max(16, int(frame_w * scale))
+                frame_h = max(16, int(frame_h * scale))
         self.resize(frame_w, frame_h)
 
     def closeEvent(self, event) -> None:
