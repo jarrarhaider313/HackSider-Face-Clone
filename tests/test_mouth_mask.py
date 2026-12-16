@@ -14,11 +14,14 @@ class MouthLandmarkSteadyTest(unittest.TestCase):
     def setUp(self):
         face_swapper._MOUTH_LANDMARKS_PREV = None
 
-    def test_the_lips_stay_on_this_frame(self):
+    def test_a_turn_of_the_mouth_follows_without_a_pop(self):
         base = np.array([[0, 0], [20, 0], [20, 10], [0, 10]], np.float32)
         face_swapper._steady_mouth_landmarks(base)
         spoken = face_swapper._steady_mouth_landmarks(base + [8, 0])
-        self.assertAlmostEqual(float(spoken[0, 0]), 8.0)
+        # Mostly this frame, so speech is not left behind, and not snapped
+        # to the raw point, which flashes the beard on a turn.
+        self.assertGreater(float(spoken[0, 0]), 5.0)
+        self.assertLess(float(spoken[0, 0]), 8.0)
 
     def test_a_large_move_is_taken_whole(self):
         base = np.array([[0, 0], [20, 0], [20, 10], [0, 10]], np.float32)

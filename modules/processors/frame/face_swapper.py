@@ -533,7 +533,7 @@ def _get_soft_alpha(size: int) -> np.ndarray:
         # the head had turned far enough for them to enter the circle.
         jaw = np.zeros((size, size), dtype=np.uint8)
         jaw_center = (size // 2, int(size * 0.56))
-        jaw_axes = (max(1, int(size * 0.47)), max(1, int(size * 0.44)))
+        jaw_axes = (max(1, int(size * 0.52)), max(1, int(size * 0.46)))
         cv2.ellipse(jaw, jaw_center, jaw_axes, 0, 0, 360, 255, -1)
         # Solid through the cheek. A soft edge there flashes between the
         # clone and the camera as the face moves.
@@ -544,6 +544,12 @@ def _get_soft_alpha(size: int) -> np.ndarray:
         )
         jaw = np.clip(jaw.astype(np.float32) * ramp_y[:, None], 0, 255).astype(np.uint8)
         mask = np.maximum(mask, jaw)
+        # The beard sits on a half-transparent rim. A one-pixel move of
+        # the face flashes that rim between the clone and the camera.
+        # The beard stays fully the clone. Only a thin outer edge fades.
+        beard = mask[size // 2 :].astype(np.float32)
+        beard = np.where(beard >= 160.0, 255.0, np.clip((beard - 40.0) * (255.0 / 120.0), 0.0, 255.0))
+        mask[size // 2 :] = beard.astype(np.uint8)
         # The blurred circle is only half opaque across the forehead, so the
         # swap sits there like a filter. Its upper corners are the dark
         # border of the crop, which shows on each side of the forehead.
@@ -1542,12 +1548,40 @@ def process_video(source_path: str, temp_frame_paths: List[str]) -> None:
 # ==========================
 
 def _steady_mouth_landmarks(points: np.ndarray) -> np.ndarray:
-    """Use this frame's lip outline.
+    """Keep this frame's lip shape, and hold a shimmer of the outline.
 
-    Blending with the previous outline pasted the real mouth where the
-    lips used to be, so speech sat off the mouth.
+    The lip box jitters by a pixel or two. That walks the real mouth
+    across the beard. A word or a head turn moves farther than that
+    shimmer and is used as detected, so speech stays on the lips.
     """
-    return np.asarray(points, dtype=np.float32)
+    global _MOUTH_LANDMARKS_PREV
+    pts = np.asarray(points, dtype=np.float32)
+    prev = _MOUTH_LANDMARKS_PREV
+    if (
+        prev is None
+        or prev.shape != pts.shape
+        or not np.all(np.isfinite(pts))
+    ):
+        _MOUTH_LANDMARKS_PREV = None if not np.all(np.isfinite(pts)) else pts.copy()
+        return pts
+    center = pts.mean(axis=0)
+    prev_center = prev.mean(axis=0)
+    shift = float(np.linalg.norm(center - prev_center))
+    width = float(np.ptp(pts[:, 0]))
+    # A move larger than the mouth itself is a new place, not a turn.
+    if width < 1.0 or shift > 1.5 * width:
+        _MOUTH_LANDMARKS_PREV = pts.copy()
+        return pts
+    # A turn follows. The outline is not replaced in one frame, which is
+    # what flashes the beard while the head goes left or right.
+    travel = min(1.0, shift / width)
+    follow = 0.55 + 0.35 * travel
+    shape_follow = 0.72 + 0.23 * travel
+    shape = shape_follow * (pts - center) + (1.0 - shape_follow) * (prev - prev_center)
+    held_center = follow * center + (1.0 - follow) * prev_center
+    held = held_center + shape
+    _MOUTH_LANDMARKS_PREV = held
+    return held
 
 
 def create_lower_mouth_mask(

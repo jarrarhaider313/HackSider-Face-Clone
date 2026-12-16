@@ -1359,9 +1359,10 @@ def _stabilize_live_face(previous, detected, outlier_run: int):
 
     A single-frame jump keeps the face already on screen. A jump that
     persists is a real movement and is followed. Smaller motion is blended.
-    A turn that stays on the same person uses this frame's landmarks, so the
-    beard is in the turned place at once. A jump to a different place is
-    still ignored until it persists. Faces without landmarks pass through
+    A large turn uses this frame's landmarks, so the beard arrives with the
+    head. A turn that is still moving is followed closely, without the
+    detector's one-pixel shake. A jump to a different place is still
+    ignored until it persists. Faces without landmarks pass through
     unchanged.
     """
     prev_kps = getattr(previous, "kps", None) if previous is not None else None
@@ -1386,9 +1387,29 @@ def _stabilize_live_face(previous, detected, outlier_run: int):
         )
     )
     if turning:
-        # The new pose, including the chin, is used as detected. Blending
-        # it with the front view keeps the beard in the old place for a
-        # few frames.
+        # A large change of pose is this frame's face, so the beard arrives
+        # with the turn instead of lingering on the front view. A turn that
+        # is still underway is followed closely, and the detector's
+        # one-pixel shake is left out so the beard edge does not flash.
+        big_turn = (
+            abs(new_eye - eye) / eye > 0.35
+            or shift > 0.55 * eye
+        )
+        if big_turn:
+            return detected, 0
+        weight = 0.90
+        detected.kps = (
+            weight * new_kps + (1.0 - weight) * prev_kps
+        ).astype(np.float32)
+        prev_box = getattr(previous, "bbox", None)
+        new_box = getattr(detected, "bbox", None)
+        if prev_box is not None and new_box is not None:
+            prev_box = np.asarray(prev_box, dtype=np.float32)
+            new_box = np.asarray(new_box, dtype=np.float32)
+            if prev_box.shape == new_box.shape:
+                detected.bbox = (
+                    weight * new_box + (1.0 - weight) * prev_box
+                )
         return detected, 0
     if eye > 1.0 and shift > _LIVE_FACE_OUTLIER_IOD * eye:
         outlier_run += 1
