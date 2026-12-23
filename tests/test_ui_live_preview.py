@@ -46,7 +46,7 @@ class _StubCapture:
         self.actual_fps = 30.0
         self.released = False
 
-    def start(self, width=0, height=0, fps=0):
+    def start(self, width=0, height=0, fps=0, measure_fps=True):
         return True
 
     def read(self):
@@ -94,7 +94,7 @@ class CloseEventShutdownTest(unittest.TestCase):
         """__init__ returns early when the camera will not open, so closeEvent
         runs against a half-built window."""
         class _DeadCapture(_StubCapture):
-            def start(self, width=0, height=0, fps=0):
+            def start(self, width=0, height=0, fps=0, measure_fps=True):
                 return False
 
         with patch.object(ui, "VideoCapturer", _DeadCapture):

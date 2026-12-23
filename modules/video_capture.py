@@ -33,7 +33,7 @@ class VideoCapturer:
                     f"Invalid device index {device_index}. Available devices: {len(devices)}"
                 )
 
-    def start(self, width: int = 960, height: int = 540, fps: int = 60) -> bool:
+    def start(self, width: int = 960, height: int = 540, fps: int = 60, measure_fps: bool = True) -> bool:
         """Initialize and start video capture"""
         self._req_width = width
         self._req_height = height
@@ -119,8 +119,16 @@ class VideoCapturer:
             # even when the camera delivers 60.  Measure empirically by
             # timing a burst of frames.
             reported_fps = self.cap.get(cv2.CAP_PROP_FPS)
-            self.actual_fps = self._measure_fps(warmup=10, sample=30,
-                                                fallback=reported_fps or fps)
+            fallback_fps = reported_fps or fps or 30.0
+            # A full FPS probe reads about 40 frames on the UI thread. If
+            # another laptop feed is already live, that pause freezes its
+            # picture. Use the camera's reported rate instead.
+            if measure_fps:
+                self.actual_fps = self._measure_fps(
+                    warmup=10, sample=30, fallback=fallback_fps
+                )
+            else:
+                self.actual_fps = fallback_fps if fallback_fps > 1 else 30.0
 
             print(f"[VideoCapturer] {self.actual_width}x{self.actual_height} "
                   f"@ {self.actual_fps:.1f}fps (reported={reported_fps:.0f})",

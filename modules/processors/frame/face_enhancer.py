@@ -347,15 +347,18 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
     # AND we're in single-face mode — the cache holds exactly one enhancement,
     # so reusing it in many_faces mode would paste the same face onto every
     # detected target.
-    many_faces_mode = getattr(modules.globals, "many_faces", False)
+    from modules.camera_lane import current, value
+    many_faces_mode = bool(value("many_faces", False))
+    lane = current()
+    cache = lane.enh_cache if lane is not None else _enh_live_cache
     use_cache = detected_faces is not None and not many_faces_mode
     if use_cache:
-        _enh_live_cache['frame_count'] += 1
+        cache['frame_count'] += 1
         current_kps = getattr(faces[0], "kps", None)
         run_inference_this_frame = should_refresh_enhancement(
-            _pose_moved(current_kps, _enh_live_cache.get("kps")),
-            _enh_live_cache["enhanced_bgr"] is not None,
-            _enh_live_cache["frame_count"],
+            _pose_moved(current_kps, cache.get("kps")),
+            cache["enhanced_bgr"] is not None,
+            cache["frame_count"],
         )
     else:
         run_inference_this_frame = True
@@ -396,11 +399,11 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                 shape_mask = aligned_shape_alpha(face, affine_matrix, align_size)
                 # Cache for reuse on next frame
                 if use_cache:
-                    _enh_live_cache['enhanced_bgr'] = enhanced_bgr
-                    _enh_live_cache['affine_matrix'] = affine_matrix
-                    _enh_live_cache['align_size'] = align_size
-                    _enh_live_cache['shape_mask'] = shape_mask
-                    _enh_live_cache['kps'] = landmarks_5.copy()
+                    cache['enhanced_bgr'] = enhanced_bgr
+                    cache['affine_matrix'] = affine_matrix
+                    cache['align_size'] = align_size
+                    cache['shape_mask'] = shape_mask
+                    cache['kps'] = landmarks_5.copy()
 
                 _paste_back(
                     temp_frame, enhanced_bgr, affine_matrix,
@@ -411,7 +414,7 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                 continue
         else:
             # Reuse cached enhanced face — just paste back onto current frame
-            cached = _enh_live_cache
+            cached = cache
             if cached['enhanced_bgr'] is not None:
                 affine = cached['affine_matrix']
                 current_kps = getattr(face, "kps", None)

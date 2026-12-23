@@ -115,7 +115,8 @@ def restore_real_lips(swapped: np.ndarray, original: np.ndarray, face: Face) -> 
     if outer.shape != (12, 2) or not np.all(np.isfinite(outer)):
         return swapped
     center = outer.mean(axis=0)
-    size = float(getattr(modules.globals, "mouth_mask_size", 0.0) or 0.0)
+    from modules.camera_lane import value
+    size = float(value("mouth_mask_size", 0.0) or 0.0)
     extra = max(0.0, min(1.0, size / 100.0))
     expand = 1.34 + extra * 1.4
     chin = 1.0 + extra * 1.4
@@ -214,7 +215,8 @@ def create_lower_mouth_mask(
         center = np.mean(lower_lip_landmarks, axis=0)
 
         # Expand the landmarks outward using the mouth_mask_size
-        mouth_mask_size = getattr(modules.globals, "mouth_mask_size", 0.0) # 0-100 slider
+        from modules.camera_lane import value
+        mouth_mask_size = value("mouth_mask_size", 0.0) # 0-100 slider
         expansion_factor = 1 + (mouth_mask_size / 100.0) * 2.5
 
         # Expand with extra downward bias toward chin

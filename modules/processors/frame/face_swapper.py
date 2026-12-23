@@ -680,10 +680,11 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
     """
     # _fast_paste_back writes in-place on the GPU path. The real lips are
     # copied back from the camera frame, so that frame has to stay intact.
-    opacity = getattr(modules.globals, "opacity", 1.0)
+    from modules.camera_lane import value
+    opacity = value("opacity", 1.0)
     opacity = max(0.0, min(1.0, opacity))
-    mouth_mask_enabled = getattr(modules.globals, "mouth_mask", False)
-    poisson_blend_enabled = getattr(modules.globals, "poisson_blend", False)
+    mouth_mask_enabled = value("mouth_mask", False)
+    poisson_blend_enabled = value("poisson_blend", False)
     original_frame = temp_frame.copy()
 
     if temp_frame.dtype != np.uint8:
@@ -700,7 +701,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
 
         from modules.face_analyser import ensure_landmarks
         ensure_landmarks(temp_frame, [target_face])
-        forehead = _forehead_gradient(target_face, modules.globals.forehead_height)
+        forehead = _forehead_gradient(target_face, value("forehead_height", 1.0))
         swapped_frame = _fast_paste_back(
             temp_frame, bgr_fake, _aimg_dummy, M, forehead, target_face
         )
@@ -732,7 +733,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
             )
 
             # Draw bounding box only while slider is being dragged
-            if getattr(modules.globals, "show_mouth_mask_box", False):
+            if value("show_mouth_mask_box", False):
                 mouth_mask_data = (mouth_mask, mouth_cutout, mouth_box, lower_lip_polygon)
                 swapped_frame = draw_mouth_mask_visualization(
                     swapped_frame, target_face, mouth_mask_data
@@ -742,7 +743,7 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
     # Mask derived from the swap's own affine (M) + swapped pixels (bgr_fake),
     # so it tracks the swapped face exactly per-frame — no landmark jitter,
     # no EMA, no lag. See _apply_poisson_blend.
-    if getattr(modules.globals, "poisson_blend", False):
+    if poisson_blend_enabled:
         swapped_frame = _apply_poisson_blend(
             swapped_frame, original_frame, target_face, M, bgr_fake, forehead
         )
@@ -910,52 +911,58 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
     session.run); keep this in step if the pinned insightface version changes.
     HyperSwap has no emap and uses its own normalization.
     """
-    if not hasattr(face_swapper, "emap"):
-        return face_swapper.infer_aligned(source_face, aimg)
-    blob = cv2.dnn.blobFromImage(
-        aimg,
-        1.0 / face_swapper.input_std,
-        face_swapper.input_size,
-        (face_swapper.input_mean,) * 3,
-        swapRB=True,
-    )
-    latent = source_face.normed_embedding.reshape((1, -1))
-    latent = np.dot(latent, face_swapper.emap)
-    latent /= np.linalg.norm(latent)
-    inputs = {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent}
-    session = face_swapper.session
-    if isinstance(session, _CudaGraphSessionAdapter):
-        # Replaying the captured graph from this thread races the detector's
-        # CUDA work on the default stream and fails with "operation not
-        # permitted when stream is capturing" (ORT CUDA failure 900). The
-        # plain session is only a couple of ms slower.
-        session = session._underlying
-    if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
-        with modules.globals.dml_lock:
+    with THREAD_LOCK:
+        if not hasattr(face_swapper, "emap"):
+            return face_swapper.infer_aligned(source_face, aimg)
+        blob = cv2.dnn.blobFromImage(
+            aimg,
+            1.0 / face_swapper.input_std,
+            face_swapper.input_size,
+            (face_swapper.input_mean,) * 3,
+            swapRB=True,
+        )
+        latent = source_face.normed_embedding.reshape((1, -1))
+        latent = np.dot(latent, face_swapper.emap)
+        latent /= np.linalg.norm(latent)
+        inputs = {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent}
+        session = face_swapper.session
+        if isinstance(session, _CudaGraphSessionAdapter):
+            # Replaying the captured graph from this thread races the detector's
+            # CUDA work on the default stream and fails with "operation not
+            # permitted when stream is capturing" (ORT CUDA failure 900). The
+            # plain session is only a couple of ms slower.
+            session = session._underlying
+        if any("DmlExecutionProvider" in p for p in modules.globals.execution_providers):
+            with modules.globals.dml_lock:
+                pred = session.run(face_swapper.output_names, inputs)[0]
+        else:
             pred = session.run(face_swapper.output_names, inputs)[0]
-    else:
-        pred = session.run(face_swapper.output_names, inputs)[0]
-    bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
-    return np.ascontiguousarray(bgr_fake[:, :, ::-1])
+        bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(bgr_fake[:, :, ::-1])
 
 
 # --- START: Helper function for interpolation and sharpening ---
 def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.ndarray]) -> Frame:
     """Applies sharpening and interpolation with Apple Silicon optimizations."""
     global PREVIOUS_FRAME_RESULT
+    from modules.camera_lane import current, value
 
-    sharpness_value = getattr(modules.globals, "sharpness", 0.0)
+    sharpness_value = value("sharpness", 0.0)
     enable_interpolation = getattr(modules.globals, "enable_interpolation", False)
+    lane = current()
+    previous = lane.previous_frame if lane is not None else PREVIOUS_FRAME_RESULT
 
     # Skip copy when no post-processing is active
     if sharpness_value <= 0.0 and not enable_interpolation:
-        PREVIOUS_FRAME_RESULT = None
+        if lane is not None:
+            lane.previous_frame = None
+        else:
+            PREVIOUS_FRAME_RESULT = None
         return current_frame
 
     processed_frame = current_frame.copy()
 
     # 1. Apply Sharpening (if enabled) with optimized kernel for Apple Silicon
-    sharpness_value = getattr(modules.globals, "sharpness", 0.0)
     if sharpness_value > 0.0 and swapped_face_bboxes:
         height, width = processed_frame.shape[:2]
         for bbox in swapped_face_bboxes:
@@ -996,11 +1003,11 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
     final_frame = processed_frame # Start with the current (potentially sharpened) frame
 
     if enable_interpolation and 0 < interpolation_weight < 1:
-        if PREVIOUS_FRAME_RESULT is not None and PREVIOUS_FRAME_RESULT.shape == processed_frame.shape and PREVIOUS_FRAME_RESULT.dtype == processed_frame.dtype:
+        if previous is not None and previous.shape == processed_frame.shape and previous.dtype == processed_frame.dtype:
             # Perform interpolation
             try:
                  final_frame = gpu_add_weighted(
-                    PREVIOUS_FRAME_RESULT, 1.0 - interpolation_weight,
+                    previous, 1.0 - interpolation_weight,
                     processed_frame, interpolation_weight,
                     0
                  )
@@ -1009,19 +1016,21 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
             except cv2.error as interp_e:
                  # print(f"Warning: OpenCV error during interpolation: {interp_e}") # Debug
                  final_frame = processed_frame # Use current frame if interpolation fails
-                 PREVIOUS_FRAME_RESULT = None # Reset state if error occurs
+                 previous = None
 
             # Update the state for the next frame *with the interpolated result*
-            PREVIOUS_FRAME_RESULT = final_frame.copy()
+            previous = final_frame.copy()
         else:
             # If previous frame invalid or doesn't match, use current frame and update state
-            if PREVIOUS_FRAME_RESULT is not None and PREVIOUS_FRAME_RESULT.shape != processed_frame.shape:
-                # print("Info: Frame shape changed, resetting interpolation state.") # Debug
-                pass
-            PREVIOUS_FRAME_RESULT = processed_frame.copy()
+            previous = processed_frame.copy()
     else:
          # Interpolation is off or weight is invalid — no need to cache
-         PREVIOUS_FRAME_RESULT = None
+         previous = None
+
+    if lane is not None:
+        lane.previous_frame = previous
+    else:
+        PREVIOUS_FRAME_RESULT = previous
 
 
     return final_frame
@@ -1036,7 +1045,8 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
             internal face detection call (saves ~30-40ms per frame).
             Ignored when many_faces mode is active.
     """
-    if getattr(modules.globals, "opacity", 1.0) == 0:
+    from modules.camera_lane import value
+    if value("opacity", 1.0) == 0:
         global PREVIOUS_FRAME_RESULT
         PREVIOUS_FRAME_RESULT = None
         return temp_frame
@@ -1044,7 +1054,7 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
     processed_frame = temp_frame
     swapped_face_bboxes = []
 
-    if modules.globals.many_faces:
+    if value("many_faces", False):
         many_faces = get_many_faces(processed_frame)
         if many_faces:
             current_swap_target = processed_frame.copy()
@@ -1067,7 +1077,8 @@ def process_frame(source_face: Face, temp_frame: Frame, target_face: Face = None
 
 def process_frame_v2(temp_frame: Frame, temp_frame_path: str = "") -> Frame:
     """Handles complex mapping scenarios (map_faces=True) and live streams."""
-    if getattr(modules.globals, "opacity", 1.0) == 0:
+    from modules.camera_lane import value
+    if value("opacity", 1.0) == 0:
         # If opacity is 0, no swap happens, so no post-processing needed.
         # Also reset interpolation state if it was active.
         global PREVIOUS_FRAME_RESULT

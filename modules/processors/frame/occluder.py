@@ -6,6 +6,7 @@ alone, so head movement does not flicker.
 """
 
 import os
+import threading
 
 import cv2
 import numpy as np
@@ -14,6 +15,7 @@ _HIDE: np.ndarray | None = None
 _DETECTOR = None
 _FAILED = False
 _HAND_STREAK = 0
+_HAND_LOCK = threading.Lock()
 
 _MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -124,11 +126,41 @@ def _detector():
     return _DETECTOR
 
 
+def _lane_state():
+    from modules.camera_lane import current
+    return current()
+
+
+def _set_hide(mask: np.ndarray | None, streak: int) -> None:
+    global _HIDE, _HAND_STREAK
+    lane = _lane_state()
+    if lane is not None:
+        lane.hide_mask = mask
+        lane.hand_streak = streak
+        return
+    _HIDE = mask
+    _HAND_STREAK = streak
+
+
+def _hide_mask() -> np.ndarray | None:
+    lane = _lane_state()
+    if lane is not None:
+        return lane.hide_mask
+    return _HIDE
+
+
+def _hand_streak() -> int:
+    lane = _lane_state()
+    if lane is not None:
+        return int(lane.hand_streak)
+    return _HAND_STREAK
+
+
 def prepare(frame: np.ndarray) -> None:
     """Find hands on this camera frame. Call once, before the swap."""
-    global _HIDE, _HAND_STREAK
-    _HIDE = None
+    _set_hide(None, _hand_streak())
     if frame is None or frame.ndim < 2 or frame.shape[0] < 64 or frame.shape[1] < 64:
+        _set_hide(None, 0)
         return
     detector = _detector()
     if detector is None:
@@ -139,12 +171,15 @@ def prepare(frame: np.ndarray) -> None:
     rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
     try:
-        result = detector.detect(image)
+        # The hand landmarker is one shared CPU model. Lock only the detect
+        # call so the other camera can keep capturing and pasting.
+        with _HAND_LOCK:
+            result = detector.detect(image)
     except Exception:
-        _HAND_STREAK = 0
+        _set_hide(None, 0)
         return
     if not result.hand_landmarks:
-        _HAND_STREAK = 0
+        _set_hide(None, 0)
         return
     hands = []
     labels = result.handedness or []
@@ -157,22 +192,22 @@ def prepare(frame: np.ndarray) -> None:
             hands.append(points)
     mask = hand_mask_from_points(height, width, hands)
     if mask is None:
-        _HAND_STREAK = 0
+        _set_hide(None, 0)
         return
     # One stray detection must not punch a hole in the mouth.
-    _HAND_STREAK += 1
-    if _HAND_STREAK >= 2:
-        _HIDE = mask
+    streak = _hand_streak() + 1
+    _set_hide(mask if streak >= 2 else None, streak)
 
 
 def hand_overlaps(face) -> bool:
     """True when the current hand mask covers this face."""
-    if _HIDE is None or face is None:
+    hide = _hide_mask()
+    if hide is None or face is None:
         return False
     bbox = getattr(face, "bbox", None)
     if not isinstance(bbox, np.ndarray) or bbox.shape[0] < 4:
         return False
-    height, width = _HIDE.shape[:2]
+    height, width = hide.shape[:2]
     x1, y1, x2, y2 = (float(v) for v in bbox[:4])
     pad_x = (x2 - x1) * 0.15
     pad_y = (y2 - y1) * 0.15
@@ -182,7 +217,7 @@ def hand_overlaps(face) -> bool:
     y2 = min(height, int(y2 + pad_y))
     if x1 >= x2 or y1 >= y2:
         return False
-    return int(_HIDE[y1:y2, x1:x2].max()) >= 128
+    return int(hide[y1:y2, x1:x2].max()) >= 128
 
 
 def apply_hand_hide(alpha: np.ndarray, hide: np.ndarray | None) -> np.ndarray:
@@ -193,6 +228,7 @@ def apply_hand_hide(alpha: np.ndarray, hide: np.ndarray | None) -> np.ndarray:
 
 
 def punch_hand(alpha: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> np.ndarray:
-    if _HIDE is None:
+    hide = _hide_mask()
+    if hide is None:
         return alpha
-    return apply_hand_hide(alpha, _HIDE[y1:y2, x1:x2])
+    return apply_hand_hide(alpha, hide[y1:y2, x1:x2])

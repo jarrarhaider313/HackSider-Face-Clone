@@ -66,6 +66,18 @@ DP-1 connected (normal left inverted right x axis y axis)
         plan = port_plan(parse_xrandr(text), "DP")
         self.assertEqual(plan, ("enable", "DP-1", "1920x1080", "DP-0"))
 
+    def test_the_second_free_displayport_is_camera_three(self):
+        text = THIS_PC + """\
+DP-1 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+DP-2 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+"""
+        outputs = parse_xrandr(text)
+        self.assertEqual(port_plan(outputs, "DP", 0)[1], "DP-1")
+        self.assertEqual(port_plan(outputs, "DP", 1), ("enable", "DP-2", "1920x1080", "DP-0"))
+        self.assertIsNone(port_plan(outputs, "DP", 2))
+
 
 class HdmiFrameTest(unittest.TestCase):
     def test_widescreen_camera_fills_1080p(self):

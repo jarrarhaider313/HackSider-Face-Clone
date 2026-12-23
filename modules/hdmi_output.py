@@ -96,8 +96,12 @@ def feed_plan(outputs: list[DisplayOutput]):
     return port_plan(outputs, "HDMI")
 
 
-def port_plan(outputs: list[DisplayOutput], prefix: str):
-    """Plan one laptop output. The main monitor is never used as a feed."""
+def port_plan(outputs: list[DisplayOutput], prefix: str, index: int = 0):
+    """Plan one laptop output. The main monitor is never used as a feed.
+
+    ``index`` picks the first, second, or later free port of that kind, so
+    camera 2 and camera 3 can each own a different DisplayPort.
+    """
     prefix = prefix.upper()
     ports = [
         output for output in outputs
@@ -105,17 +109,27 @@ def port_plan(outputs: list[DisplayOutput], prefix: str):
         and output.name.upper().startswith(prefix)
         and not output.primary
     ]
-    if not ports:
+    ports.sort(key=lambda output: output.name)
+    if index < 0 or index >= len(ports):
         return None
     primary = next((output for output in outputs if output.primary), None)
-    for output in ports:
-        if output.width > 0 and output.height > 0 and not _overlaps(output, primary):
-            return ("use", output.name, output.x, output.y, output.width, output.height)
-    mode = _pick_mode(ports[0])
+    output = ports[index]
+    if output.width > 0 and output.height > 0 and not _overlaps(output, primary):
+        return ("use", output.name, output.x, output.y, output.width, output.height)
+    mode = _pick_mode(output)
     if mode is None:
         return None
     beside = _rightmost_name(outputs) or (primary.name if primary is not None else None)
-    return ("enable", ports[0].name, f"{mode[0]}x{mode[1]}", beside)
+    return ("enable", output.name, f"{mode[0]}x{mode[1]}", beside)
+
+
+def laptop_feed_slot(slot: int) -> tuple[str, int] | None:
+    """Camera 1 uses HDMI. Camera 2 and 3 use the first and second free DisplayPort."""
+    if slot == 0:
+        return ("HDMI", 0)
+    if slot in (1, 2):
+        return ("DP", slot - 1)
+    return None
 
 
 def _rightmost_name(outputs: list[DisplayOutput]) -> str | None:
@@ -158,19 +172,28 @@ def ensure_hdmi_extended() -> None:
     _ensure_prefix("HDMI", "hdmi")
 
 
-def ensure_displayport_extended() -> None:
-    """Turn a free DisplayPort into a second laptop screen.
+def ensure_displayport_extended(index: int = 0) -> None:
+    """Turn a free DisplayPort into a laptop screen.
 
     The monitor stays on the primary DisplayPort. Only another connected
-    DisplayPort is used, so laptop B cannot land on this PC's screen.
+    DisplayPort is used, so a laptop cannot land on this PC's screen.
     """
-    _ensure_prefix("DP", "displayport")
+    _ensure_prefix("DP", "displayport", index)
 
 
-_last_enable_by_port = {"HDMI": 0.0, "DP": 0.0}
+def ensure_laptop_feed(slot: int) -> None:
+    chosen = laptop_feed_slot(slot)
+    if chosen is None:
+        return
+    prefix, index = chosen
+    label = "hdmi" if prefix == "HDMI" else "displayport"
+    _ensure_prefix(prefix, label, index)
 
 
-def _ensure_prefix(prefix: str, label: str) -> None:
+_last_enable_by_port: dict[str, float] = {}
+
+
+def _ensure_prefix(prefix: str, label: str, index: int = 0) -> None:
     try:
         result = subprocess.run(
             ["xrandr", "--query"],
@@ -181,13 +204,14 @@ def _ensure_prefix(prefix: str, label: str) -> None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return
-    plan = port_plan(parse_xrandr(result.stdout), prefix)
+    plan = port_plan(parse_xrandr(result.stdout), prefix, index)
     if plan is None or plan[0] != "enable":
         return
     now = time.monotonic()
-    if now - _last_enable_by_port.get(prefix, 0.0) < 5:
+    key = plan[1]
+    if now - _last_enable_by_port.get(key, 0.0) < 5:
         return
-    _last_enable_by_port[prefix] = now
+    _last_enable_by_port[key] = now
     command = ["xrandr", "--output", plan[1], "--mode", plan[2]]
     if plan[3]:
         command.extend(["--right-of", plan[3]])

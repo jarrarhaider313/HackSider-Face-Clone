@@ -148,28 +148,31 @@ def _analyse_faces(frame: Frame) -> list:
     """
     fa = get_face_analyser()
 
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric="default")
-    if bboxes.shape[0] == 0:
-        return []
+    # Detector, recognition, and landmarks share one analyser. Two live
+    # cameras must not enter those models at the same time.
+    with FACE_ANALYSER_LOCK:
+        bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric="default")
+        if bboxes.shape[0] == 0:
+            return []
 
-    need_landmark = _needs_landmark()
-    rec_model = fa.models.get("recognition")
-    lmk_model = fa.models.get("landmark_2d_106") if need_landmark else None
+        need_landmark = _needs_landmark()
+        rec_model = fa.models.get("recognition")
+        lmk_model = fa.models.get("landmark_2d_106") if need_landmark else None
 
-    from insightface.app.common import Face
+        from insightface.app.common import Face
 
-    faces = []
-    for i in range(bboxes.shape[0]):
-        face = Face(bbox=bboxes[i, 0:4],
-                    kps=kpss[i] if kpss is not None else None,
-                    det_score=bboxes[i, 4])
-        if rec_model is not None:
-            rec_model.get(frame, face)
-        if lmk_model is not None:
-            lmk_model.get(frame, face)
-        faces.append(face)
+        faces = []
+        for i in range(bboxes.shape[0]):
+            face = Face(bbox=bboxes[i, 0:4],
+                        kps=kpss[i] if kpss is not None else None,
+                        det_score=bboxes[i, 4])
+            if rec_model is not None:
+                rec_model.get(frame, face)
+            if lmk_model is not None:
+                lmk_model.get(frame, face)
+            faces.append(face)
 
-    return faces
+        return faces
 
 
 def get_one_face(frame: Frame, faces: Any = None) -> Any:
