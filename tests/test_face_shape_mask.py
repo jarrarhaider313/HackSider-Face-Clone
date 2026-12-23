@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from modules.processors.frame.face_masking import aligned_shape_alpha
+from modules.processors.frame.face_masking import aligned_shape_alpha, restore_real_lips
 
 
 class _Face:
@@ -44,6 +44,17 @@ class FaceShapeMaskTest(unittest.TestCase):
         self.assertGreater(int(mask[130, 100]), 200)
         self.assertGreater(int(mask[148, 100]), 200)
         self.assertEqual(int(mask[130, 20]), 0)
+
+    def test_real_lips_replace_the_swapped_mouth_only(self):
+        landmarks = np.zeros((106, 2), dtype=np.float32)
+        lip = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+        landmarks[52:64, 0] = 100 + 18 * np.cos(lip)
+        landmarks[52:64, 1] = 120 + 8 * np.sin(lip)
+        swapped = np.zeros((200, 200, 3), np.uint8)
+        original = np.full((200, 200, 3), 220, np.uint8)
+        out = restore_real_lips(swapped, original, _Face(landmarks))
+        self.assertGreater(int(out[120, 100, 0]), 200)
+        self.assertEqual(int(out[20, 20, 0]), 0)
 
     def test_missing_landmarks_leave_the_round_mask_in_place(self):
         matrix = np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32)

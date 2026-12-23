@@ -21,8 +21,6 @@ from modules.cluster_analysis import find_closest_centroid
 from modules.gpu_processing import gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted, gpu_resize
 from modules.platform_info import OPENVINO_PROVIDER_CONFIG
 import os
-from collections import deque
-import time
 
 FACE_SWAPPER = None
 _LOADED_SWAP_KEY = None
@@ -223,15 +221,7 @@ def _apply_poisson_blend(swapped_frame: Frame, original_frame: Frame,
     except Exception:
         return swapped_frame
 
-# --- START: Mac M1-M5 Optimizations ---
 IS_APPLE_SILICON = platform.system() == 'Darwin' and platform.machine() == 'arm64'
-FRAME_CACHE = deque(maxlen=3)  # Cache for frame reuse
-FACE_DETECTION_CACHE = {}  # Cache face detections
-LAST_DETECTION_TIME = 0
-DETECTION_INTERVAL = 0.033  # ~30 FPS detection rate for live mode
-FRAME_SKIP_COUNTER = 0
-ADAPTIVE_QUALITY = True
-# --- END: Mac M1-M5 Optimizations ---
 
 abs_dir = os.path.dirname(os.path.abspath(__file__))
 models_dir = os.path.join(
@@ -663,9 +653,11 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame, strict: b
                     frame, target_face, source_face, paste_back=False
                 )
         else:
-            bgr_fake, M = face_swapper.get(
-                frame, target_face, source_face, paste_back=False
-            )
+            # The loaded model, including the InSwapper CUDA graph, is shared.
+            with THREAD_LOCK:
+                bgr_fake, M = face_swapper.get(
+                    frame, target_face, source_face, paste_back=False
+                )
     except Exception as e:
         print(f"Error during face swap: {e}")
         return unchanged()
@@ -673,8 +665,10 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame, strict: b
     if not isinstance(bgr_fake, np.ndarray):
         return unchanged()
     pasted = paste_swapped_face(temp_frame, bgr_fake, M, target_face)
-    if strict and pasted is temp_frame:
-        return None
+    # A failed paste returns None. The untouched camera frame is also a miss:
+    # treating either one as a finished swap would flash the real face.
+    if pasted is None or (strict and pasted is temp_frame):
+        return None if strict else temp_frame
     return pasted
 
 
@@ -684,21 +678,13 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
     ``M`` is the alignment of ``target_face`` in ``temp_frame``. The mouth
     mask, Poisson blend and opacity settings are applied here.
     """
-    # _fast_paste_back writes in-place on the GPU path.  Only copy when
-    # mouth_mask or opacity < 1 need an unmodified original.
+    # _fast_paste_back writes in-place on the GPU path. The real lips are
+    # copied back from the camera frame, so that frame has to stay intact.
     opacity = getattr(modules.globals, "opacity", 1.0)
     opacity = max(0.0, min(1.0, opacity))
     mouth_mask_enabled = getattr(modules.globals, "mouth_mask", False)
     poisson_blend_enabled = getattr(modules.globals, "poisson_blend", False)
-    # Poisson blend's seamlessClone needs the genuine pre-swap frame as its
-    # destination. Without this, original_frame aliases temp_frame, which
-    # _fast_paste_back mutates in place — so seamlessClone would blend the
-    # swapped face onto the already-swapped frame (no visible effect).
-    needs_original = opacity < 1.0 or mouth_mask_enabled or poisson_blend_enabled
-    if needs_original:
-        original_frame = temp_frame.copy()
-    else:
-        original_frame = temp_frame
+    original_frame = temp_frame.copy()
 
     if temp_frame.dtype != np.uint8:
         temp_frame = np.clip(temp_frame, 0, 255).astype(np.uint8)
@@ -721,10 +707,13 @@ def paste_swapped_face(temp_frame: Frame, bgr_fake: np.ndarray, M: np.ndarray, t
 
     except Exception as e:
         print(f"Error during face swap: {e}")
-        return original_frame
+        return None
 
     # --- Post-swap Processing (Masking, Opacity, etc.) ---
     # Now, work with the guaranteed uint8 'swapped_frame'
+
+    from modules.processors.frame.face_masking import restore_real_lips
+    swapped_frame = restore_real_lips(swapped_frame, original_frame, target_face)
 
     if mouth_mask_enabled: # Check if mouth_mask is enabled
         # Create a mask for the target face
@@ -842,7 +831,8 @@ class AsyncLiveSwapper:
         # A result made for a previous source image must not be pasted.
         if result is None or result[0] is not source_face:
             return frame
-        return paste_swapped_face(frame, result[1], M, target_face)
+        pasted = paste_swapped_face(frame, result[1], M, target_face)
+        return frame if pasted is None else pasted
 
     def clear(self) -> None:
         """Forget the current result and any waiting crop, e.g. because the
@@ -948,42 +938,6 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
     bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
     return np.ascontiguousarray(bgr_fake[:, :, ::-1])
 
-
-# --- START: Mac M1-M5 Optimized Face Detection ---
-def get_faces_optimized(frame: Frame, use_cache: bool = True) -> Optional[List[Face]]:
-    """Optimized face detection for live mode on Apple Silicon"""
-    global LAST_DETECTION_TIME, FACE_DETECTION_CACHE
-    
-    if not use_cache or not IS_APPLE_SILICON:
-        # Standard detection
-        if modules.globals.many_faces:
-            return get_many_faces(frame)
-        else:
-            face = get_one_face(frame)
-            return [face] if face else None
-    
-    # Adaptive detection rate for live mode
-    current_time = time.time()
-    time_since_last = current_time - LAST_DETECTION_TIME
-    
-    # Skip detection if too soon (adaptive frame skipping)
-    if time_since_last < DETECTION_INTERVAL and FACE_DETECTION_CACHE:
-        return FACE_DETECTION_CACHE.get('faces')
-    
-    # Perform detection
-    LAST_DETECTION_TIME = current_time
-    if modules.globals.many_faces:
-        faces = get_many_faces(frame)
-    else:
-        face = get_one_face(frame)
-        faces = [face] if face else None
-    
-    # Cache results
-    FACE_DETECTION_CACHE['faces'] = faces
-    FACE_DETECTION_CACHE['timestamp'] = current_time
-    
-    return faces
-# --- END: Mac M1-M5 Optimized Face Detection ---
 
 # --- START: Helper function for interpolation and sharpening ---
 def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.ndarray]) -> Frame:

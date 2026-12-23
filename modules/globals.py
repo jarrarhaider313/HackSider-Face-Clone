@@ -1,10 +1,6 @@
 # --- START OF FILE globals.py ---
 
-import os
 from typing import List, Dict, Any
-
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-WORKFLOW_DIR = os.path.join(ROOT_DIR, "workflow")
 
 # Canonical media extensions, defined once so the file dialogs and
 # has_image_extension never drift. GIF is intentionally excluded: OpenCV's
@@ -20,6 +16,7 @@ simple_map: Dict[str, Any] = {}             # Stores simplified map (embeddings/
 
 # Paths
 source_path: str | None = None
+source_path_b: str | None = None  # Face for the second laptop camera
 target_path: str | None = None
 output_path: str | None = None
 
@@ -41,10 +38,10 @@ video_quality: int | None = None # Typically a CRF value or bitrate
 # Live Mode Options
 live_mirror: bool = False
 live_resizable: bool = True
-camera_input_combobox: Any | None = None # Placeholder for UI element if needed
-webcam_preview_running: bool = False
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
+hdmi_output: bool = True         # Fill the HDMI port so a capture card can feed a laptop
+dual_laptop: bool = False        # Camera A to HDMI, camera B to a free DisplayPort
 
 # System Configuration
 max_memory: int | None = None        # Memory limit in GB? (Needs clarification)
@@ -97,3 +94,6 @@ capture_resolution: tuple = (640, 480)
 
 import threading
 dml_lock = threading.Lock()
+# One live frame at a time. Two cameras share the detector, swap model,
+# and hand mask, so their frames must not overlap.
+live_frame_lock = threading.Lock()

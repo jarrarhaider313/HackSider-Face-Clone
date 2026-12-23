@@ -501,5 +501,70 @@ class AsyncSwapWorkerTest(unittest.TestCase):
         self.assertEqual(swapped, ["A", "A", "B", "C"])
 
 
+class ManyFacesHoldTest(unittest.TestCase):
+    """Many-faces mode swaps every detection. A miss must keep that swap
+    so a face leaving the camera edge does not flash the real face."""
+
+    def test_missed_detection_keeps_the_last_many_face_swap(self):
+        class _Face:
+            def __init__(self):
+                self.bbox = np.array([0, 0, 8, 8], dtype=np.float32)
+                self.kps = np.zeros((5, 2), dtype=np.float32)
+
+        class _Swapper:
+            NAME = "DLC.FACE-SWAPPER"
+
+            @staticmethod
+            def swap_face(_source, _target, frame, strict=False):
+                out = frame.copy()
+                out[:] = 10
+                return out
+
+            @staticmethod
+            def apply_post_processing(frame, _bboxes):
+                return frame
+
+        detections = iter([[_Face()], None])
+        capture_q = queue.Queue(maxsize=2)
+        processed_q = queue.Queue(maxsize=2)
+        stop = threading.Event()
+        modules.globals.map_faces = False
+        modules.globals.many_faces = True
+        modules.globals.live_async_swap = False
+        modules.globals.live_mirror = False
+        modules.globals.opacity = 1.0
+        modules.globals.source_path = "A"
+        modules.globals.fp_ui = {
+            "face_enhancer": False,
+            "face_enhancer_gpen256": False,
+            "face_enhancer_gpen512": False,
+        }
+        self.addCleanup(setattr, modules.globals, "many_faces", False)
+        self.addCleanup(setattr, modules.globals, "map_faces", False)
+
+        def colored(value):
+            return np.full((16, 16, 3), value, dtype=np.uint8)
+
+        with patch.object(ui, "imread_unicode", lambda *_a, **_kw: colored(1)), \
+             patch.object(ui, "get_one_face", lambda *_: _Face()), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
+             patch.object(ui, "detect_many_faces_fast", lambda *_: next(detections)), \
+             patch.object(ui, "ensure_landmarks", lambda *_: None), \
+             patch.object(ui, "update_status", lambda *_: None):
+            worker = ui._ProcessingWorker(capture_q, processed_q, stop, 10.0)
+            worker.start()
+            try:
+                capture_q.put(colored(200), timeout=5)
+                first = processed_q.get(timeout=5)
+                capture_q.put(colored(180), timeout=5)
+                missed = processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+
+        self.assertEqual(int(first[0, 0, 0]), 10)
+        self.assertEqual(int(missed[0, 0, 0]), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

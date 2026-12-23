@@ -2,6 +2,7 @@ import os
 import shutil
 from typing import Any
 import insightface
+import numpy as np
 import threading
 
 import modules.globals
@@ -194,26 +195,73 @@ def get_many_faces(frame: Frame) -> Any:
     except IndexError:
         return None
 
+def _detect_boxes(frame: Frame):
+    fa = get_face_analyser()
+    with FACE_ANALYSER_LOCK:
+        return fa.det_model.detect(frame, max_num=0, metric='default')
+
+
+def _face_from_detection(bboxes, kpss, index: int):
+    from insightface.app.common import Face
+    return Face(bbox=bboxes[index, :4], kps=kpss[index], det_score=bboxes[index, 4])
+
+
+def _edge_face_from_padding(frame: Frame):
+    """Find a face the detector missed because it was cut by the frame edge.
+
+    Padding gives the detector the missing side of that face. A box that
+    lands in the middle after the pad is removed is ignored, so a false
+    hit in the border does not become a swap target.
+    """
+    height, width = frame.shape[:2]
+    pad = max(48, min(height, width) // 8)
+    padded = np.pad(frame, ((pad, pad), (pad, pad), (0, 0)), mode="constant")
+    bboxes, kpss = _detect_boxes(padded)
+    if bboxes is None or kpss is None or bboxes.shape[0] == 0:
+        return None
+    bboxes = np.array(bboxes, dtype=np.float32, copy=True)
+    kpss = np.array(kpss, dtype=np.float32, copy=True)
+    bboxes[:, [0, 2]] -= pad
+    bboxes[:, [1, 3]] -= pad
+    kpss[:, :, 0] -= pad
+    kpss[:, :, 1] -= pad
+    edge = []
+    margin = 2
+    for index in range(bboxes.shape[0]):
+        x1, y1, x2, y2 = bboxes[index, :4]
+        if x2 < 0 or y2 < 0 or x1 > width or y1 > height:
+            continue
+        if x1 <= margin or y1 <= margin or x2 >= width - margin or y2 >= height - margin:
+            edge.append(index)
+    if not edge:
+        return None
+    index = min(edge, key=lambda item: bboxes[item, 0])
+    bboxes[index, 0] = np.clip(bboxes[index, 0], 0, width)
+    bboxes[index, 1] = np.clip(bboxes[index, 1], 0, height)
+    bboxes[index, 2] = np.clip(bboxes[index, 2], 0, width)
+    bboxes[index, 3] = np.clip(bboxes[index, 3], 0, height)
+    return _face_from_detection(bboxes, kpss, index)
+
+
 def detect_one_face_fast(frame: Frame) -> Any:
     """Detection-only — skips landmark and recognition models.
 
     Returns a Face with bbox, kps, det_score (enough for face swap).
     ~10ms vs ~16ms for full get_one_face() at 1080p.
     """
-    from insightface.app.common import Face
-    fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
+    bboxes, kpss = _detect_boxes(frame)
     if bboxes.shape[0] == 0:
-        return None
+        return _edge_face_from_padding(frame)
     idx = int(bboxes[:, 0].argmin())
-    return Face(bbox=bboxes[idx, :4], kps=kpss[idx], det_score=bboxes[idx, 4])
+    return _face_from_detection(bboxes, kpss, idx)
 
 
 def detect_many_faces_fast(frame: Frame) -> Any:
     """Detection-only multi-face — skips landmark and recognition."""
     from insightface.app.common import Face
     fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
+    with FACE_ANALYSER_LOCK:
+        bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
     if bboxes.shape[0] == 0:
         return None
     return [Face(bbox=bboxes[i, :4], kps=kpss[i], det_score=bboxes[i, 4])
@@ -245,7 +293,8 @@ def ensure_landmarks(frame: Frame, faces: Any) -> None:
         # so getattr(..., None) is the safe presence check.
         if getattr(face, "landmark_2d_106", None) is None and getattr(face, "bbox", None) is not None:
             try:
-                lmk_model.get(frame, face)
+                with FACE_ANALYSER_LOCK:
+                    lmk_model.get(frame, face)
             except Exception as e:  # pragma: no cover - never break the swap
                 print(f"Error computing 2d106 landmarks: {e}")
 

@@ -47,11 +47,17 @@ class _Fmt(ctypes.Structure):
 
 # VIDIOC_S_FMT = _IOWR('V', 5, struct v4l2_format)
 _VIDIOC_S_FMT = (3 << 30) | (ctypes.sizeof(_Fmt) << 16) | (ord("V") << 8) | 5
+# VIDIOC_STREAMON = _IOW('V', 18, int). Streaming marks this opener as the
+# writer, so closing the camera restores it for the next Live start.
+_VIDIOC_STREAMON = (1 << 30) | (ctypes.sizeof(ctypes.c_int) << 16) | (ord("V") << 8) | 18
 _YUYV = 0x56595559
 
 
 def publish(frame: np.ndarray) -> None:
     if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 2 or frame.shape[1] < 2:
+        return
+    # The laptop path uses the HDMI port. This device is only for Meet on this PC.
+    if not os.path.exists(_DEVICE):
         return
     _ensure_thread()
     try:
@@ -118,6 +124,13 @@ def _open_camera(width: int, height: int):
     if int(fmt.fmt.pix.sizeimage) <= 0:
         os.close(fd)
         print("[virtual-cam] camera did not accept a picture size", flush=True)
+        return None
+    buf_type = ctypes.c_int(2)  # V4L2_BUF_TYPE_VIDEO_OUTPUT
+    try:
+        fcntl.ioctl(fd, _VIDIOC_STREAMON, buf_type)
+    except OSError as exc:
+        os.close(fd)
+        print(f"[virtual-cam] camera did not start ({exc})", flush=True)
         return None
     print(f"[virtual-cam] {_DEVICE} is {width}x{height} for Meet", flush=True)
     return fd

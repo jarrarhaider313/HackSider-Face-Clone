@@ -92,12 +92,24 @@ class VideoCapturer:
                 # This camera delivers about 25fps. Asking for 60 makes V4L2
                 # renegotiate and the following read fails.
                 ask_fps = min(int(fps), 30) if platform.system() == "Linux" else fps
-                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-                self.cap.set(cv2.CAP_PROP_FPS, ask_fps)
+                self._apply_capture_format(width, height, ask_fps)
                 if platform.system() == "Linux":
                     self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    # 960x540 is not a real mode on this camera, so V4L2
+                    # silently falls back to 640x360. Prefer a listed size.
+                    got = (
+                        int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                        int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                    )
+                    if got != (width, height):
+                        for fallback in ((1920, 1080), (1280, 720), (640, 360)):
+                            self._apply_capture_format(fallback[0], fallback[1], ask_fps)
+                            got = (
+                                int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                                int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                            )
+                            if got == fallback:
+                                break
 
             # Read back resolution (usually reliable)
             self.actual_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -122,6 +134,13 @@ class VideoCapturer:
             if self.cap:
                 self.cap.release()
             return False
+
+    def _apply_capture_format(self, width: int, height: int, fps: int) -> None:
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        self.cap.set(cv2.CAP_PROP_FOURCC, fourcc)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_FPS, fps)
 
     def read(self) -> Tuple[bool, Optional[np.ndarray]]:
         """Read a frame from the camera"""

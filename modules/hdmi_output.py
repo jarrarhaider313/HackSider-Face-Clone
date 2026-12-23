@@ -1,0 +1,198 @@
+"""Send the live picture out of the HDMI port.
+
+A USB capture card on that port is an ordinary webcam to a laptop, so Meet
+can select it without any software on the laptop. This module only decides
+which HDMI output to use. The window that fills it lives in the UI.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+_GEOM = re.compile(r"^(\d+)x(\d+)\+(\d+)\+(\d+)$")
+_MODE = re.compile(r"^\s+(\d+)x(\d+)\s")
+
+
+@dataclass
+class DisplayOutput:
+    name: str
+    connected: bool
+    primary: bool
+    width: int = 0
+    height: int = 0
+    x: int = 0
+    y: int = 0
+    modes: list[tuple[int, int]] = field(default_factory=list)
+    preferred: tuple[int, int] | None = None
+
+
+def parse_xrandr(text: str) -> list[DisplayOutput]:
+    outputs: list[DisplayOutput] = []
+    current: DisplayOutput | None = None
+    for line in text.splitlines():
+        if line and not line.startswith((" ", "\t")) and "connected" in line.split()[:3]:
+            parts = line.split()
+            current = DisplayOutput(
+                name=parts[0],
+                connected=parts[1] == "connected",
+                primary="primary" in parts,
+            )
+            for part in parts:
+                match = _GEOM.fullmatch(part)
+                if match:
+                    current.width = int(match.group(1))
+                    current.height = int(match.group(2))
+                    current.x = int(match.group(3))
+                    current.y = int(match.group(4))
+                    break
+            outputs.append(current)
+            continue
+        if current is None:
+            continue
+        match = _MODE.match(line)
+        if not match:
+            continue
+        size = (int(match.group(1)), int(match.group(2)))
+        if size not in current.modes:
+            current.modes.append(size)
+        if "+" in line and current.preferred is None:
+            current.preferred = size
+    return outputs
+
+
+def _overlaps(output: DisplayOutput, primary: DisplayOutput | None) -> bool:
+    if primary is None or output.width <= 0 or primary.width <= 0:
+        return False
+    return not (
+        output.x + output.width <= primary.x
+        or primary.x + primary.width <= output.x
+        or output.y + output.height <= primary.y
+        or primary.y + primary.height <= output.y
+    )
+
+
+def _pick_mode(output: DisplayOutput) -> tuple[int, int] | None:
+    for wanted in ((1920, 1080), (1280, 720)):
+        if wanted in output.modes:
+            return wanted
+    if output.preferred is not None:
+        return output.preferred
+    return output.modes[0] if output.modes else None
+
+
+def feed_plan(outputs: list[DisplayOutput]):
+    """Return how the HDMI port should be used.
+
+    ``("use", name, x, y, width, height)`` means the port is already a
+    separate screen. ``("enable", name, mode, beside)`` means it is plugged
+    in but still off or copied on top of the main screen.
+    """
+    return port_plan(outputs, "HDMI")
+
+
+def port_plan(outputs: list[DisplayOutput], prefix: str):
+    """Plan one laptop output. The main monitor is never used as a feed."""
+    prefix = prefix.upper()
+    ports = [
+        output for output in outputs
+        if output.connected
+        and output.name.upper().startswith(prefix)
+        and not output.primary
+    ]
+    if not ports:
+        return None
+    primary = next((output for output in outputs if output.primary), None)
+    for output in ports:
+        if output.width > 0 and output.height > 0 and not _overlaps(output, primary):
+            return ("use", output.name, output.x, output.y, output.width, output.height)
+    mode = _pick_mode(ports[0])
+    if mode is None:
+        return None
+    beside = _rightmost_name(outputs) or (primary.name if primary is not None else None)
+    return ("enable", ports[0].name, f"{mode[0]}x{mode[1]}", beside)
+
+
+def _rightmost_name(outputs: list[DisplayOutput]) -> str | None:
+    placed = [
+        output for output in outputs
+        if output.connected and output.width > 0 and output.height > 0
+    ]
+    if not placed:
+        return None
+    return max(placed, key=lambda output: output.x + output.width).name
+
+
+def frame_for_output(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Scale a camera frame to fill the HDMI picture without cropping the face."""
+    if width < 2 or height < 2:
+        return frame
+    src_h, src_w = frame.shape[:2]
+    if src_w == width and src_h == height:
+        return frame
+    scale = min(width / src_w, height / src_h)
+    out_w = max(2, int(src_w * scale) // 2 * 2)
+    out_h = max(2, int(src_h * scale) // 2 * 2)
+    # Lanczos keeps detail when a smaller camera frame has to fill the HDMI picture.
+    resized = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+    if out_w == width and out_h == height:
+        return resized
+    canvas = np.zeros((height, width, 3), np.uint8)
+    left = (width - out_w) // 2
+    top = (height - out_h) // 2
+    canvas[top:top + out_h, left:left + out_w] = resized
+    return canvas
+
+
+def ensure_hdmi_extended() -> None:
+    """Turn a plugged-in HDMI port into a screen beside the main monitor.
+
+    A capture card only receives the HDMI picture. If that port is off, or it
+    is a copy of this monitor, the laptop would see the wrong image.
+    """
+    _ensure_prefix("HDMI", "hdmi")
+
+
+def ensure_displayport_extended() -> None:
+    """Turn a free DisplayPort into a second laptop screen.
+
+    The monitor stays on the primary DisplayPort. Only another connected
+    DisplayPort is used, so laptop B cannot land on this PC's screen.
+    """
+    _ensure_prefix("DP", "displayport")
+
+
+_last_enable_by_port = {"HDMI": 0.0, "DP": 0.0}
+
+
+def _ensure_prefix(prefix: str, label: str) -> None:
+    try:
+        result = subprocess.run(
+            ["xrandr", "--query"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    plan = port_plan(parse_xrandr(result.stdout), prefix)
+    if plan is None or plan[0] != "enable":
+        return
+    now = time.monotonic()
+    if now - _last_enable_by_port.get(prefix, 0.0) < 5:
+        return
+    _last_enable_by_port[prefix] = now
+    command = ["xrandr", "--output", plan[1], "--mode", plan[2]]
+    if plan[3]:
+        command.extend(["--right-of", plan[3]])
+    print(f"[{label}]", " ".join(command), flush=True)
+    try:
+        subprocess.run(command, capture_output=True, text=True, timeout=4, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[{label}] could not enable {plan[1]} ({exc})", flush=True)
