@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import platform as _platform
 import sys
-from typing import List, Tuple
+from typing import List
 
 IS_WINDOWS: bool = _platform.system() == "Windows"
 IS_MACOS: bool = _platform.system() == "Darwin"
@@ -49,22 +49,6 @@ OPENVINO_PROVIDER_CONFIG = (
     "OpenVINOExecutionProvider",
     {"device_type": "AUTO:GPU,NPU,CPU"},
 )
-
-
-def camera_backends() -> List[Tuple[int, int]]:
-    """Return an ordered list of ``(device_index, cv2_backend)`` attempts.
-
-    Windows prefers MSMF (60fps capable) with DirectShow as fallback.
-    macOS/Linux use the default backend (AVFoundation / V4L2).
-    """
-    import cv2
-    if IS_WINDOWS:
-        return [
-            (0, cv2.CAP_MSMF),
-            (0, cv2.CAP_DSHOW),
-            (0, cv2.CAP_ANY),
-        ]
-    return [(0, cv2.CAP_ANY)]
 
 
 def accelerator_label() -> str:

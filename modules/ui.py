@@ -305,7 +305,6 @@ def save_switch_states():
         "color_correction": modules.globals.color_correction,
         "nsfw_filter": modules.globals.nsfw_filter,
         "live_mirror": modules.globals.live_mirror,
-        "live_resizable": modules.globals.live_resizable,
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "live_async_swap": modules.globals.live_async_swap,
@@ -339,7 +338,6 @@ def load_switch_states():
         modules.globals.color_correction = state.get("color_correction", False)
         modules.globals.nsfw_filter = state.get("nsfw_filter", False)
         modules.globals.live_mirror = state.get("live_mirror", False)
-        modules.globals.live_resizable = state.get("live_resizable", False)
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.live_async_swap = state.get("live_async_swap", False)
@@ -1267,10 +1265,8 @@ class MainWindow(QMainWindow):
         if pct == 0:
             update_status("Transparency set to 0% - Face swapping disabled.")
         elif pct == 100:
-            modules.globals.face_swapper_enabled = True
             update_status("Transparency set to 100%.")
         else:
-            modules.globals.face_swapper_enabled = True
             update_status(f"Transparency set to {pct}%")
 
     def _on_sharpness_change(self, value: float) -> None:
@@ -1389,6 +1385,9 @@ class MainWindow(QMainWindow):
         if camera_index in _cameras_taken_by_others(self.lane_index):
             self.set_status(_("That camera is already used by another camera window"))
             return
+        if _LIVE_PREVIEWS[self.lane_index] is not None:
+            _LIVE_PREVIEWS[self.lane_index].raise_()
+            return
         if _LIVE_MAPPER is not None and _LIVE_MAPPER.isVisible():
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
@@ -1400,17 +1399,39 @@ class MainWindow(QMainWindow):
             if source_path is None:
                 self.set_status(_("Please select a source image first"))
                 return
-            from modules.face_analyser import get_face_analyser
-            from modules.processors.frame.face_swapper import get_face_swapper
-            get_face_analyser()
-            get_face_swapper()
+            if getattr(self, "_live_starting", False):
+                return
             if self._primary():
                 from modules.camera_lane import sync_from_globals
                 sync_from_globals(self._lane())
-            _open_lane_preview(self.lane_index, camera_index)
+            self._live_starting = True
+            self.btn_live.setEnabled(False)
+            self.set_status(_("Starting live..."))
+            worker = _LiveStartWorker(camera_index, self._lane())
+            self._live_start_worker = worker
+            worker.started_ok.connect(
+                lambda capturer, index=camera_index: self._live_camera_ready(index, capturer)
+            )
+            worker.failed.connect(self._live_start_failed)
+            worker.start()
         else:
             modules.globals.source_target_map = []
             _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
+
+    def _live_camera_ready(self, camera_index: int, capturer) -> None:
+        self._live_starting = False
+        self._live_start_worker = None
+        self.btn_live.setEnabled(True)
+        if capturer is None:
+            self.set_status(_("Failed to start camera"))
+            return
+        _open_lane_preview(self.lane_index, camera_index, capturer=capturer)
+
+    def _live_start_failed(self, message: str) -> None:
+        self._live_starting = False
+        self._live_start_worker = None
+        self.btn_live.setEnabled(True)
+        self.set_status(message)
 
     def closeEvent(self, event):
         if not self._primary():
@@ -1423,15 +1444,6 @@ class MainWindow(QMainWindow):
         # Treat OS-level close as Destroy click
         self._destroy_cb()
         event.accept()
-
-
-def _update_tumbler(var: str, value: bool) -> None:
-    modules.globals.fp_ui[var] = value
-    save_switch_states()
-    # If we're currently in a live preview, refresh frame processors so
-    # toggling enhancers takes effect immediately.
-    if _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW.isVisible():
-        get_frame_processors_modules(modules.globals.frame_processors)
 
 
 # ─── preview window (still-image / video scrub) ──────────────────────────
@@ -1508,6 +1520,49 @@ class PreviewWindow(QWidget):
 
 
 # ─── webcam preview window ───────────────────────────────────────────────
+
+
+class _LiveStartWorker(QThread):
+    """Load the live models and open the camera off the UI thread.
+
+    Doing that work in the Live click froze the window long enough for the
+    desktop to mark it as not responding.
+    """
+
+    started_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, camera_index: int, lane):
+        super().__init__()
+        self.camera_index = camera_index
+        self.lane = lane
+
+    def run(self) -> None:
+        capturer = None
+        try:
+            from modules.face_analyser import get_face_analyser
+            from modules.processors.frame.face_swapper import get_face_swapper
+            get_face_analyser()
+            get_face_swapper()
+            req_w, req_h = self.lane.capture_resolution
+            already_live = any(preview is not None for preview in _LIVE_PREVIEWS)
+            capturer = VideoCapturer(self.camera_index)
+            if not capturer.start(req_w, req_h, 60, measure_fps=not already_live):
+                self.failed.emit("Failed to start camera")
+                return
+            print(
+                f"[webcam] Camera running at {capturer.actual_width}x"
+                f"{capturer.actual_height}@{capturer.actual_fps:.0f}fps",
+                flush=True,
+            )
+            self.started_ok.emit(capturer)
+        except Exception as exc:
+            if capturer is not None:
+                try:
+                    capturer.release()
+                except Exception:
+                    pass
+            self.failed.emit(f"Could not start live: {exc}")
 
 
 class _CaptureWorker(QThread):
@@ -1676,7 +1731,6 @@ class _ProcessingWorker(QThread):
         camera_fps: float,
         source_path: str | None = None,
         follow_global_source: bool = True,
-        single_face: bool = False,
         lane=None,
     ):
         super().__init__()
@@ -1686,7 +1740,6 @@ class _ProcessingWorker(QThread):
         self._fps = camera_fps
         self.source_path = source_path
         self.follow_global_source = follow_global_source
-        self.single_face = single_face
         self.lane = lane
 
     def run(self) -> None:
@@ -1744,7 +1797,7 @@ class _ProcessingWorker(QThread):
                         source_path = modules.globals.source_path
                     else:
                         source_path = self.source_path
-                    many_faces = bool(value("many_faces", False)) and not self.single_face
+                    many_faces = bool(value("many_faces", False))
                     if not source_path:
                         # Clearing the selection also invalidates cached and
                         # in-flight swaps before processing another frame.
@@ -1980,23 +2033,38 @@ class _ProcessingWorker(QThread):
             async_swapper.close()
 
 
+def _monitor_qscreen():
+    """The desktop monitor. GUI windows stay here, not on a laptop output."""
+    app = QApplication.instance()
+    if app is None:
+        return None
+    from modules.hdmi_output import monitor_output
+    name = monitor_output()
+    if name:
+        for screen in app.screens():
+            if screen.name() == name:
+                return screen
+    return app.primaryScreen()
+
+
 def _laptop_screen(slot: int):
     """Camera 1 uses HDMI. Later cameras use free DisplayPorts in name order."""
     app = QApplication.instance()
     if app is None:
         return None
-    primary = app.primaryScreen()
+    from modules.hdmi_output import monitor_output
+    monitor = monitor_output()
     hdmi = sorted(
         (
             screen for screen in app.screens()
-            if screen is not primary and screen.name().upper().startswith("HDMI")
+            if screen.name().upper().startswith("HDMI") and screen.name() != monitor
         ),
         key=lambda screen: screen.name(),
     )
     displayports = sorted(
         (
             screen for screen in app.screens()
-            if screen is not primary and screen.name().upper().startswith("DP")
+            if screen.name().upper().startswith("DP") and screen.name() != monitor
         ),
         key=lambda screen: screen.name(),
     )
@@ -2096,6 +2164,7 @@ class HdmiFeedWindow(QWidget):
         key = (screen.name(), geo.x(), geo.y(), geo.width(), geo.height())
         self._output_size = (max(2, geo.width()), max(2, geo.height()))
         if key == self._screen_key and self.isVisible() and self.geometry() == geo:
+            self.raise_()
             return
         self._screen_key = key
         self._announced = False
@@ -2132,10 +2201,10 @@ class WebcamPreviewWindow(QWidget):
         follow_global_source: bool = True,
         output: str = "HDMI",
         publish_virtual: bool = True,
-        single_face: bool = False,
         title: str = "Live Preview",
         lane=None,
         slot: int = 0,
+        capturer=None,
     ):
         super().__init__()
         self.setObjectName("preview")
@@ -2152,16 +2221,19 @@ class WebcamPreviewWindow(QWidget):
         self._image_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self._image_label, 1)
 
-        self._cap = VideoCapturer(camera_index)
-        if lane is not None:
-            req_w, req_h = lane.capture_resolution
+        if capturer is None:
+            self._cap = VideoCapturer(camera_index)
+            if lane is not None:
+                req_w, req_h = lane.capture_resolution
+            else:
+                req_w, req_h = modules.globals.capture_resolution
+            already_live = any(preview is not None for preview in _LIVE_PREVIEWS)
+            if not self._cap.start(req_w, req_h, 60, measure_fps=not already_live):
+                update_status("Failed to start camera")
+                QTimer.singleShot(0, self.close)
+                return
         else:
-            req_w, req_h = modules.globals.capture_resolution
-        already_live = any(preview is not None for preview in _LIVE_PREVIEWS)
-        if not self._cap.start(req_w, req_h, 60, measure_fps=not already_live):
-            update_status("Failed to start camera")
-            QTimer.singleShot(0, self.close)
-            return
+            self._cap = capturer
 
         camera_fps = self._cap.actual_fps
         print(
@@ -2183,7 +2255,6 @@ class WebcamPreviewWindow(QWidget):
             camera_fps,
             source_path=source_path,
             follow_global_source=follow_global_source,
-            single_face=single_face,
             lane=lane,
         )
         self._capture_worker.start()
@@ -2267,13 +2338,11 @@ class WebcamPreviewWindow(QWidget):
         event.accept()
 
 
-def _cameras_taken_by_others(lane_index: int, live_only: bool = False) -> set:
+def _cameras_taken_by_others(lane_index: int) -> set:
     taken = set()
     count = int(getattr(modules.globals, "camera_count", 1))
     for index in range(count):
         if index == lane_index:
-            continue
-        if live_only and _LIVE_PREVIEWS[index] is None:
             continue
         window = _CAMERA_WINDOWS[index]
         if window is None:
@@ -2339,8 +2408,8 @@ def _apply_camera_count(count: int) -> None:
         if _CAMERA_WINDOWS[index] is None:
             window = MainWindow(start_cb, destroy_cb, lane_index=index)
             _CAMERA_WINDOWS[index] = window
-            _place_camera_window(window, index)
             window.show()
+            _place_camera_window(window, index)
             window._refresh_cameras()
     for index in range(count, 3):
         preview = _LIVE_PREVIEWS[index]
@@ -2358,7 +2427,8 @@ def _apply_camera_count(count: int) -> None:
 
 
 def _place_camera_window(window: MainWindow, index: int) -> None:
-    screen = window.screen().availableGeometry() if window.screen() is not None else None
+    monitor = _monitor_qscreen()
+    screen = monitor.availableGeometry() if monitor is not None else None
     if screen is None:
         return
     x = screen.x() + 24 + index * (ROOT_WIDTH + 12)
@@ -2373,23 +2443,11 @@ def _other_live_preview_running(current) -> bool:
     return _WEBCAM_PREVIEW is not None and _WEBCAM_PREVIEW is not current
 
 
-def _close_live_previews() -> None:
-    global _WEBCAM_PREVIEW
-    for window in list(_LIVE_PREVIEWS):
-        if window is not None:
-            window.close()
-    if _WEBCAM_PREVIEW is not None:
-        _WEBCAM_PREVIEW.close()
-    _WEBCAM_PREVIEW = None
-    for index in range(3):
-        _LIVE_PREVIEWS[index] = None
-
-
 def _open_webcam_preview(camera_index: int) -> None:
     _open_lane_preview(0, camera_index)
 
 
-def _open_lane_preview(lane_index: int, camera_index: int) -> None:
+def _open_lane_preview(lane_index: int, camera_index: int, capturer=None) -> None:
     global _WEBCAM_PREVIEW
     from modules.camera_lane import lane, sync_from_globals
     previous = _LIVE_PREVIEWS[lane_index]
@@ -2415,10 +2473,10 @@ def _open_lane_preview(lane_index: int, camera_index: int) -> None:
         follow_global_source=lane_index == 0,
         output="HDMI" if lane_index == 0 else "DP",
         publish_virtual=not multi and lane_index == 0,
-        single_face=multi or lane_index > 0,
         title=f"Camera {lane_index + 1}",
         lane=camera_lane,
         slot=lane_index,
+        capturer=capturer,
     )
     if getattr(preview, "_processing_worker", None) is None:
         update_status(f"Could not start camera {lane_index + 1}")
@@ -2685,6 +2743,8 @@ class _Window:
 
     def mainloop(self) -> None:
         self._main.show()
+        _place_camera_window(self._main, 0)
+        QTimer.singleShot(400, lambda: _place_camera_window(self._main, 0))
         source = os.environ.get("DLC_START_LIVE", "")
         if not (source and os.path.isfile(source)):
             self._app.exec()
@@ -2732,6 +2792,9 @@ def init(
         _close_live_windows()
         return destroy(*args, **kwargs)
 
+    from modules.hdmi_output import keep_monitor_primary
+    keep_monitor_primary()
+
     _MAIN = MainWindow(start, _destroy_with_cleanup)
     _CAMERA_WINDOWS[0] = _MAIN
     _PREVIEW = PreviewWindow()
@@ -2739,5 +2802,9 @@ def init(
     # Route status updates onto the UI thread regardless of caller.
     _BRIDGE.statusChanged.connect(_MAIN.set_status)
     _apply_camera_count(int(getattr(modules.globals, "camera_count", 1)))
+    display_timer = QTimer(_MAIN)
+    display_timer.timeout.connect(keep_monitor_primary)
+    display_timer.start(2000)
+    _MAIN._display_timer = display_timer
 
     return _Window(_APP, _MAIN)

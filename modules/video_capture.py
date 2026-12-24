@@ -1,9 +1,8 @@
 import cv2
 import numpy as np
 import time
-from typing import Optional, Tuple, Callable
+from typing import Optional, Tuple
 import platform
-import threading
 
 # Only import Windows-specific library if on Windows
 if platform.system() == "Windows":
@@ -13,9 +12,6 @@ if platform.system() == "Windows":
 class VideoCapturer:
     def __init__(self, device_index: int):
         self.device_index = device_index
-        self.frame_callback = None
-        self._current_frame = None
-        self._frame_ready = threading.Event()
         self.is_running = False
         self.cap = None
         # Actual values reported by the camera after configuration
@@ -157,9 +153,6 @@ class VideoCapturer:
 
         ret, frame = self.cap.read()
         if ret:
-            self._current_frame = frame
-            if self.frame_callback:
-                self.frame_callback(frame)
             return True, frame
         return False, None
 
@@ -198,6 +191,3 @@ class VideoCapturer:
         except Exception:
             return fallback
 
-    def set_frame_callback(self, callback: Callable[[np.ndarray], None]) -> None:
-        """Set callback for frame processing"""
-        self.frame_callback = callback

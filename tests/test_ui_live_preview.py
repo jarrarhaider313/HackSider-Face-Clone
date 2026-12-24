@@ -565,6 +565,77 @@ class ManyFacesHoldTest(unittest.TestCase):
         self.assertEqual(int(first[0, 0, 0]), 10)
         self.assertEqual(int(missed[0, 0, 0]), 10)
 
+    def test_two_camera_mode_still_swaps_every_detected_face(self):
+        class _Face:
+            def __init__(self, mark):
+                self.bbox = np.array([0, 0, 8, 8], dtype=np.float32)
+                self.kps = np.zeros((5, 2), dtype=np.float32)
+                self.mark = mark
+
+        swapped = []
+
+        class _Swapper:
+            NAME = "DLC.FACE-SWAPPER"
+
+            @staticmethod
+            def swap_face(_source, target, frame, strict=False):
+                swapped.append(target.mark)
+                out = frame.copy()
+                out[:] = 10 + len(swapped)
+                return out
+
+            @staticmethod
+            def apply_post_processing(frame, _bboxes):
+                return frame
+
+        from modules.camera_lane import copy_defaults, lane
+
+        capture_q = queue.Queue(maxsize=2)
+        processed_q = queue.Queue(maxsize=2)
+        stop = threading.Event()
+        modules.globals.camera_count = 2
+        modules.globals.map_faces = False
+        modules.globals.live_async_swap = False
+        modules.globals.live_mirror = False
+        modules.globals.opacity = 1.0
+        camera = lane(0)
+        copy_defaults(camera)
+        camera.many_faces = True
+        camera.source_path = "A"
+        camera.opacity = 1.0
+        camera.live_mirror = False
+        camera.live_async_swap = False
+        camera.fp_ui = {
+            "face_enhancer": False,
+            "face_enhancer_gpen256": False,
+            "face_enhancer_gpen512": False,
+        }
+        self.addCleanup(setattr, modules.globals, "camera_count", 1)
+        self.addCleanup(setattr, modules.globals, "map_faces", False)
+
+        def colored(value):
+            return np.full((16, 16, 3), value, dtype=np.uint8)
+
+        with patch.object(ui, "imread_unicode", lambda *_a, **_kw: colored(1)), \
+             patch.object(ui, "get_one_face", lambda *_: _Face("source")), \
+             patch.object(ui, "get_frame_processors_modules", lambda *_: [_Swapper]), \
+             patch.object(ui, "detect_many_faces_fast", lambda *_: [_Face("left"), _Face("right")]), \
+             patch.object(ui, "detect_one_face_fast", lambda *_: _Face("only-one")), \
+             patch.object(ui, "ensure_landmarks", lambda *_: None), \
+             patch.object(ui, "update_status", lambda *_: None):
+            worker = ui._ProcessingWorker(
+                capture_q, processed_q, stop, 10.0, lane=camera
+            )
+            worker.start()
+            try:
+                capture_q.put(colored(200), timeout=5)
+                processed_q.get(timeout=5)
+            finally:
+                stop.set()
+                worker.wait(5000)
+
+        self.assertEqual(swapped, ["left", "right"])
+
 
 if __name__ == "__main__":
     unittest.main()

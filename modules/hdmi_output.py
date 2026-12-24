@@ -17,6 +17,7 @@ import numpy as np
 
 _GEOM = re.compile(r"^(\d+)x(\d+)\+(\d+)\+(\d+)$")
 _MODE = re.compile(r"^\s+(\d+)x(\d+)\s")
+_monitor_name: str | None = None
 
 
 @dataclass
@@ -66,15 +67,69 @@ def parse_xrandr(text: str) -> list[DisplayOutput]:
     return outputs
 
 
-def _overlaps(output: DisplayOutput, primary: DisplayOutput | None) -> bool:
-    if primary is None or output.width <= 0 or primary.width <= 0:
+def _overlaps(output: DisplayOutput, monitor: DisplayOutput | None) -> bool:
+    if monitor is None or output.width <= 0 or monitor.width <= 0:
         return False
     return not (
-        output.x + output.width <= primary.x
-        or primary.x + primary.width <= output.x
-        or output.y + output.height <= primary.y
-        or primary.y + primary.height <= output.y
+        output.x + output.width <= monitor.x
+        or monitor.x + monitor.width <= output.x
+        or output.y + output.height <= monitor.y
+        or monitor.y + monitor.height <= output.y
     )
+
+
+def _query_outputs() -> list[DisplayOutput]:
+    try:
+        result = subprocess.run(
+            ["xrandr", "--query"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_xrandr(result.stdout)
+
+
+def monitor_output(outputs: list[DisplayOutput] | None = None) -> str | None:
+    """The desktop monitor. A laptop feed never uses this DisplayPort.
+
+    GNOME can mark HDMI primary after the capture card is turned on. The
+    monitor is still the DisplayPort that was driving this PC's screen.
+    """
+    global _monitor_name
+    if outputs is None:
+        outputs = _query_outputs()
+    connected = [output for output in outputs if output.connected]
+    primary_dp = next(
+        (
+            output for output in connected
+            if output.primary and output.name.upper().startswith("DP")
+        ),
+        None,
+    )
+    if primary_dp is not None:
+        _monitor_name = primary_dp.name
+        return _monitor_name
+    if _monitor_name and any(output.name == _monitor_name for output in connected):
+        return _monitor_name
+    displayports = [
+        output for output in connected if output.name.upper().startswith("DP")
+    ]
+    if displayports:
+        best_area = max(output.width * output.height for output in displayports)
+        candidates = [
+            output for output in displayports
+            if output.width * output.height == best_area
+        ]
+        _monitor_name = sorted(candidates, key=lambda output: output.name)[0].name
+        return _monitor_name
+    primary = next((output for output in connected if output.primary), None)
+    if primary is not None:
+        _monitor_name = primary.name
+        return _monitor_name
+    return None
 
 
 def _pick_mode(output: DisplayOutput) -> tuple[int, int] | None:
@@ -86,16 +141,6 @@ def _pick_mode(output: DisplayOutput) -> tuple[int, int] | None:
     return output.modes[0] if output.modes else None
 
 
-def feed_plan(outputs: list[DisplayOutput]):
-    """Return how the HDMI port should be used.
-
-    ``("use", name, x, y, width, height)`` means the port is already a
-    separate screen. ``("enable", name, mode, beside)`` means it is plugged
-    in but still off or copied on top of the main screen.
-    """
-    return port_plan(outputs, "HDMI")
-
-
 def port_plan(outputs: list[DisplayOutput], prefix: str, index: int = 0):
     """Plan one laptop output. The main monitor is never used as a feed.
 
@@ -103,23 +148,24 @@ def port_plan(outputs: list[DisplayOutput], prefix: str, index: int = 0):
     camera 2 and camera 3 can each own a different DisplayPort.
     """
     prefix = prefix.upper()
+    monitor_name = monitor_output(outputs)
     ports = [
         output for output in outputs
         if output.connected
         and output.name.upper().startswith(prefix)
-        and not output.primary
+        and output.name != monitor_name
     ]
     ports.sort(key=lambda output: output.name)
     if index < 0 or index >= len(ports):
         return None
-    primary = next((output for output in outputs if output.primary), None)
+    monitor = next((output for output in outputs if output.name == monitor_name), None)
     output = ports[index]
-    if output.width > 0 and output.height > 0 and not _overlaps(output, primary):
+    if output.width > 0 and output.height > 0 and not _overlaps(output, monitor):
         return ("use", output.name, output.x, output.y, output.width, output.height)
     mode = _pick_mode(output)
     if mode is None:
         return None
-    beside = _rightmost_name(outputs) or (primary.name if primary is not None else None)
+    beside = _rightmost_name(outputs) or (monitor.name if monitor is not None else None)
     return ("enable", output.name, f"{mode[0]}x{mode[1]}", beside)
 
 
@@ -163,24 +209,6 @@ def frame_for_output(frame: np.ndarray, width: int, height: int) -> np.ndarray:
     return canvas
 
 
-def ensure_hdmi_extended() -> None:
-    """Turn a plugged-in HDMI port into a screen beside the main monitor.
-
-    A capture card only receives the HDMI picture. If that port is off, or it
-    is a copy of this monitor, the laptop would see the wrong image.
-    """
-    _ensure_prefix("HDMI", "hdmi")
-
-
-def ensure_displayport_extended(index: int = 0) -> None:
-    """Turn a free DisplayPort into a laptop screen.
-
-    The monitor stays on the primary DisplayPort. Only another connected
-    DisplayPort is used, so a laptop cannot land on this PC's screen.
-    """
-    _ensure_prefix("DP", "displayport", index)
-
-
 def ensure_laptop_feed(slot: int) -> None:
     chosen = laptop_feed_slot(slot)
     if chosen is None:
@@ -188,23 +216,43 @@ def ensure_laptop_feed(slot: int) -> None:
     prefix, index = chosen
     label = "hdmi" if prefix == "HDMI" else "displayport"
     _ensure_prefix(prefix, label, index)
+    keep_monitor_primary()
 
 
 _last_enable_by_port: dict[str, float] = {}
+_last_primary_fix = 0.0
+
+
+def keep_monitor_primary() -> None:
+    """Keep the desktop on the monitor after a capture-card port comes up."""
+    global _last_primary_fix
+    outputs = _query_outputs()
+    monitor = monitor_output(outputs)
+    if not monitor:
+        return
+    primary = next((output for output in outputs if output.primary), None)
+    if primary is not None and primary.name == monitor:
+        return
+    now = time.monotonic()
+    if now - _last_primary_fix < 2:
+        return
+    _last_primary_fix = now
+    print(f"[display] xrandr --output {monitor} --primary", flush=True)
+    try:
+        subprocess.run(
+            ["xrandr", "--output", monitor, "--primary"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[display] could not keep {monitor} as the monitor ({exc})", flush=True)
 
 
 def _ensure_prefix(prefix: str, label: str, index: int = 0) -> None:
-    try:
-        result = subprocess.run(
-            ["xrandr", "--query"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return
-    plan = port_plan(parse_xrandr(result.stdout), prefix, index)
+    outputs = _query_outputs()
+    plan = port_plan(outputs, prefix, index)
     if plan is None or plan[0] != "enable":
         return
     now = time.monotonic()

@@ -36,7 +36,6 @@ video_quality: int | None = None # Typically a CRF value or bitrate
 
 # Live Mode Options
 live_mirror: bool = False
-live_resizable: bool = True
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)
 hdmi_output: bool = True         # Fill the HDMI port so a capture card can feed a laptop
@@ -56,7 +55,6 @@ fp_ui: Dict[str, bool] = {"face_enhancer": True, "face_enhancer_gpen256": False,
 # inswapper_128_fp16 keeps the original InsightFace pipeline.
 swap_model: str = "inswapper_128_fp16"
 swap_epoch: int = 0
-face_swapper_enabled: bool = True # General toggle for the swapper processor
 opacity: float = 1.0              # Blend factor for the swapped face (0.0-1.0)
 sharpness: float = 0.5            # Sharpness enhancement for swapped face (0.0-1.0+)
 forehead_height: float = 1.0      # Fraction of forehead to swap (1 = adjustment off)
@@ -64,9 +62,6 @@ forehead_height: float = 1.0      # Fraction of forehead to swap (1 = adjustment
 # Mouth Mask Options
 mouth_mask: bool = False           # Enable mouth area masking/pasting
 show_mouth_mask_box: bool = False  # Visualize the mouth mask area (for debugging)
-mask_feather_ratio: int = 12       # Denominator for feathering calculation (higher = smaller feather)
-mask_down_size: float = 0.1        # Expansion factor for lower lip mask (relative)
-mask_size: float = 1.0             # Expansion factor for upper lip mask (relative)
 mouth_mask_size: float = 0.0       # Mouth mask size (0-100; 0=off, 100=mouth to chin)
 
 # --- START: Added for Frame Interpolation ---

@@ -12,7 +12,6 @@ Usage
     from modules.gpu_processing import (
         gpu_gaussian_blur, gpu_sharpen, gpu_add_weighted,
         gpu_resize, gpu_cvt_color, gpu_flip,
-        is_gpu_accelerated,
     )
 """
 
@@ -272,14 +271,5 @@ def gpu_flip(
             pass
 
     return cv2.flip(src, flip_code)
-
-
-# ---------------------------------------------------------------------------
-# Convenience: check at runtime whether GPU path is active
-# ---------------------------------------------------------------------------
-
-def is_gpu_accelerated() -> bool:
-    """Return ``True`` when the CUDA path will be used."""
-    return CUDA_AVAILABLE
 
 # --- END OF FILE gpu_processing.py ---
