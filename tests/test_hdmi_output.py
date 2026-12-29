@@ -2,7 +2,13 @@ import unittest
 
 import numpy as np
 
-from modules.hdmi_output import frame_for_output, monitor_output, parse_xrandr, port_plan
+from modules.hdmi_output import (
+    frame_for_output,
+    laptop_feed_slot,
+    monitor_output,
+    parse_xrandr,
+    port_plan,
+)
 import modules.hdmi_output as hdmi_output
 
 THIS_PC = """\
@@ -90,6 +96,35 @@ DP-1 connected (normal left inverted right x axis y axis)
         outputs = parse_xrandr(HDMI_PRIMARY)
         self.assertEqual(port_plan(outputs, "DP", 0)[1], "DP-5")
         self.assertIsNone(port_plan(outputs, "DP", 1))
+
+    def test_camera_one_uses_hdmi_when_that_port_is_connected(self):
+        outputs = parse_xrandr(CAPTURE_ON)
+        self.assertEqual(laptop_feed_slot(0, outputs), ("HDMI", 0))
+        self.assertEqual(laptop_feed_slot(1, outputs), ("DP", 0))
+
+    def test_camera_one_uses_a_free_displayport_when_hdmi_is_missing(self):
+        text = THIS_PC + """\
+DP-5 connected 1920x1080+2560+0 (normal left inverted right x axis y axis)
+   1920x1080     60.00*+
+"""
+        outputs = parse_xrandr(text)
+        self.assertEqual(laptop_feed_slot(0, outputs), ("DP", 0))
+        self.assertEqual(port_plan(outputs, "DP", 0)[1], "DP-5")
+        self.assertEqual(laptop_feed_slot(1, outputs), ("DP", 1))
+
+    def test_two_free_displayports_split_between_camera_one_and_two(self):
+        text = THIS_PC + """\
+DP-1 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+DP-2 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+"""
+        outputs = parse_xrandr(text)
+        self.assertEqual(laptop_feed_slot(0, outputs), ("DP", 0))
+        self.assertEqual(laptop_feed_slot(1, outputs), ("DP", 1))
+        self.assertEqual(port_plan(outputs, "DP", 0)[1], "DP-1")
+        self.assertEqual(port_plan(outputs, "DP", 1)[1], "DP-2")
+        self.assertIsNone(port_plan(outputs, "DP", 2))
 
     def test_the_second_free_displayport_is_camera_three(self):
         text = THIS_PC + """\

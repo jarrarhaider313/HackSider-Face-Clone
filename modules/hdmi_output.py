@@ -169,13 +169,24 @@ def port_plan(outputs: list[DisplayOutput], prefix: str, index: int = 0):
     return ("enable", output.name, f"{mode[0]}x{mode[1]}", beside)
 
 
-def laptop_feed_slot(slot: int) -> tuple[str, int] | None:
-    """Camera 1 uses HDMI. Camera 2 and 3 use the first and second free DisplayPort."""
-    if slot == 0:
-        return ("HDMI", 0)
-    if slot in (1, 2):
+def laptop_feed_slot(
+    slot: int, outputs: list[DisplayOutput] | None = None
+) -> tuple[str, int] | None:
+    """Pick the laptop port for one camera.
+
+    HDMI is Camera 1 when that port is connected. If HDMI is not connected,
+    Camera 1 uses the first free DisplayPort, and later cameras use the next
+    free DisplayPorts. The monitor DisplayPort is never chosen.
+    """
+    if slot not in (0, 1, 2):
+        return None
+    if outputs is None:
+        outputs = _query_outputs()
+    if port_plan(outputs, "HDMI", 0) is not None:
+        if slot == 0:
+            return ("HDMI", 0)
         return ("DP", slot - 1)
-    return None
+    return ("DP", slot)
 
 
 def _rightmost_name(outputs: list[DisplayOutput]) -> str | None:

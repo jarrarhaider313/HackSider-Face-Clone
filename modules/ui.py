@@ -1001,13 +1001,15 @@ class MainWindow(QMainWindow):
         return card
 
     def _laptop_switch_text(self) -> tuple[str, str]:
-        if self.lane_index == 0:
+        from modules.hdmi_output import laptop_feed_slot
+        chosen = laptop_feed_slot(self.lane_index)
+        if chosen is not None and chosen[0] == "HDMI":
             return (
                 "Laptop HDMI",
                 "Fill the HDMI port with this camera. Connect that port to a "
                 "USB capture card, then choose the capture card as the camera on the laptop.",
             )
-        if self.lane_index == 1:
+        if chosen is not None and chosen[1] == 0:
             return (
                 "Laptop DisplayPort",
                 "Fill the first free DisplayPort with this camera. Use a "
@@ -1015,7 +1017,7 @@ class MainWindow(QMainWindow):
             )
         return (
             "Laptop DisplayPort 2",
-            "Fill the second free DisplayPort with this camera. Use a "
+            "Fill the next free DisplayPort with this camera. Use a "
             "DisplayPort-to-HDMI cable into that laptop's capture card.",
         )
 
@@ -2048,31 +2050,25 @@ def _monitor_qscreen():
 
 
 def _laptop_screen(slot: int):
-    """Camera 1 uses HDMI. Later cameras use free DisplayPorts in name order."""
+    """Use the HDMI or free DisplayPort assigned to this camera."""
     app = QApplication.instance()
     if app is None:
         return None
-    from modules.hdmi_output import monitor_output
+    from modules.hdmi_output import laptop_feed_slot, monitor_output
+    chosen = laptop_feed_slot(slot)
+    if chosen is None:
+        return None
+    prefix, index = chosen
     monitor = monitor_output()
-    hdmi = sorted(
+    screens = sorted(
         (
             screen for screen in app.screens()
-            if screen.name().upper().startswith("HDMI") and screen.name() != monitor
+            if screen.name().upper().startswith(prefix) and screen.name() != monitor
         ),
         key=lambda screen: screen.name(),
     )
-    displayports = sorted(
-        (
-            screen for screen in app.screens()
-            if screen.name().upper().startswith("DP") and screen.name() != monitor
-        ),
-        key=lambda screen: screen.name(),
-    )
-    if slot == 0:
-        return hdmi[0] if hdmi else None
-    index = slot - 1
-    if 0 <= index < len(displayports):
-        return displayports[index]
+    if 0 <= index < len(screens):
+        return screens[index]
     return None
 
 
@@ -2086,6 +2082,10 @@ class HdmiFeedWindow(QWidget):
         self._slot = slot
         self._lane = lane
         self._output = "HDMI" if slot == 0 else "DP"
+        from modules.hdmi_output import laptop_feed_slot
+        chosen = laptop_feed_slot(slot)
+        if chosen is not None:
+            self._output = chosen[0]
         self.setWindowTitle(f"Deep-Live-Cam Camera {slot + 1}")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -2139,21 +2139,24 @@ class HdmiFeedWindow(QWidget):
                 self._announced = True
                 print(f"[camera {self._slot + 1}] laptop output is off", flush=True)
             return
-        from modules.hdmi_output import ensure_laptop_feed
+        from modules.hdmi_output import ensure_laptop_feed, laptop_feed_slot
         ensure_laptop_feed(self._slot)
+        chosen = laptop_feed_slot(self._slot)
+        if chosen is not None:
+            self._output = chosen[0]
         screen = _laptop_screen(self._slot)
         if screen is None:
             self.hide()
             if not self._announced:
                 self._announced = True
-                if self._slot == 0:
+                if chosen is not None and chosen[0] == "HDMI":
                     print("[hdmi] waiting for the capture card on the HDMI port", flush=True)
                     update_status(
                         "Plug this PC's HDMI into the capture card. The laptop will see that card as the camera."
                     )
                 else:
                     print(
-                        f"[displayport] waiting for camera {self._slot + 1} on free DisplayPort {self._slot}",
+                        f"[displayport] waiting for camera {self._slot + 1} on a free DisplayPort",
                         flush=True,
                     )
                     update_status(
@@ -2450,6 +2453,7 @@ def _open_webcam_preview(camera_index: int) -> None:
 def _open_lane_preview(lane_index: int, camera_index: int, capturer=None) -> None:
     global _WEBCAM_PREVIEW
     from modules.camera_lane import lane, sync_from_globals
+    from modules.hdmi_output import laptop_feed_slot
     previous = _LIVE_PREVIEWS[lane_index]
     if previous is not None:
         previous.close()
@@ -2471,7 +2475,7 @@ def _open_lane_preview(lane_index: int, camera_index: int, capturer=None) -> Non
         camera_index,
         source_path=camera_lane.source_path,
         follow_global_source=lane_index == 0,
-        output="HDMI" if lane_index == 0 else "DP",
+        output="HDMI" if (laptop_feed_slot(lane_index) or ("HDMI", 0))[0] == "HDMI" else "DP",
         publish_virtual=not multi and lane_index == 0,
         title=f"Camera {lane_index + 1}",
         lane=camera_lane,
